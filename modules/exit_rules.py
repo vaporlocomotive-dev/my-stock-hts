@@ -203,6 +203,7 @@ def evaluate_exit(inp: ExitInputs, rules: ExitRules) -> ExitDecision:
     if rules.use_time_stop and inp.holding_days >= rules.time_stop_days and pr < rules.time_stop_min:
         d.time_stop_due = True
         grace = (inp.state in GRACE_STATES and inp.roll_high_5 is not None and inp.roll_high_10 is not None
+                 and inp.roll_high_5 > 0 and inp.roll_high_10 > 0
                  and inp.roll_high_5 >= inp.roll_high_10)
         if rules.time_stop_strict:
             grace = False

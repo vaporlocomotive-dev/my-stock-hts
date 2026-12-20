@@ -27,6 +27,11 @@ W52_MIN_BARS = 200   # 창이 52주를 못 채우면(신규상장·차트 절단
 ATR_MIN_BARS = 15    # calculate_indicators 의 ATR 가드와 같은 값 — 두 곳이 갈리면 안 된다
 
 
+def positive_bar_mask(df):
+    """고가·저가가 모두 양수인 유효 봉 마스크 (거래정지일·부분 0원 봉 제외 SSOT)."""
+    return (df['high'] > 0) & (df['low'] > 0)
+
+
 def _positive_bars(df):
     """시·고·저가 0 인 봉(거래정지일)을 뺀다 — 0 은 극값이 아니다.
 
@@ -35,7 +40,7 @@ def _positive_bars(df):
     엉뚱해졌다. 백테스트(backtest.apply_w52_position)와 같은 규칙으로 양수 봉만 본다.
     """
     try:
-        return df[(df['high'] > 0) & (df['low'] > 0)]
+        return df[positive_bar_mask(df)]
     except Exception:
         return df
 

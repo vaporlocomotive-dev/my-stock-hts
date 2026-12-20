@@ -52,7 +52,7 @@ Chosen at startup or via `--mode`. Each mode keeps a separate config profile, so
 
 | Mode | Name | Quotes | Orders | Purpose |
 |---|---|---|---|---|
-| `1` | Paper (Observation) | KIS live | Simulated fills | Long-run observation on live quotes — real orders blocked at the source, separate DB file |
+| `1` | Paper (Observation) | KIS live (default) or Toss | Simulated fills | Long-run observation on live quotes — real orders blocked at the source, separate DB file |
 | `2` | KIS Live | KIS live | **Real orders** | Live account |
 | `3` | Toss Live | Toss | **Real orders** | Live account |
 
@@ -65,6 +65,12 @@ Chosen at startup or via `--mode`. Each mode keeps a separate config profile, so
 > Paper fills default to an immediate full fill at the order price. To exercise the order state
 > machine, `config.PAPER_FAULT_MODEL` (off by default) replays rejects, delays, partial fills and
 > cancel/fill races **deterministically from a seed** — a fault-injection tool, not a market model.
+
+To run paper trading with Toss quotes instead, set `PAPER_MARKET_DATA=toss` along with
+`TOSS_APP_KEY` and `TOSS_APP_SECRET` in your local `.env` and launch `python main.py --mode 1`.
+Make sure the host IP is allowed in Toss WTS. Paper mode queries Toss REST market data without an
+account number and records domestic simulated fills in the existing paper ledger; intraday bars use
+Toss candles while domestic daily/weekly bars prefer KRX regular-session data.
 
 ### Highlights
 
@@ -273,9 +279,9 @@ chmod +x run.sh                    # first time only
 - **One instance per mode, per host.** A second launch names the process already holding the mode and exits — two instances fight over Telegram polling (409), the KIS rate/websocket/token budget, and the same DB file. Add `--allow-duplicate` for a read-only second instance (the account lock still blocks live orders).
 - **Chart web dashboard (`--webchart`)** — view generated charts in a browser when no image viewer is available (SSH / headless). It is a static file server running as a daemon thread inside the same process, serving `chart/` only, at `http://<server IP>:9095/` by default.
   - Change the port/binding with the `WEBCHART_PORT` / `WEBCHART_HOST` environment variables. **Avoid 6000, 6566, 6665-6669, 6697 and 10080** — browsers block those ports and return `ERR_UNSAFE_PORT`.
-  - **There is no authentication.** The default binding is `0.0.0.0` (reachable from other devices on the same network); on an untrusted network set `WEBCHART_HOST=127.0.0.1` and use an SSH tunnel.
+  - **There is no authentication.** The default binding is loopback (`127.0.0.1`). To access from another host, use an SSH tunnel or explicitly set `WEBCHART_HOST=0.0.0.0` only on a trusted network.
   - **Drag to reorder cards** — the default order is newest-first, but if you drag a card into place, **that browser** remembers the order (localStorage; the server is not involved). Newly rendered charts appear at the front, newest-first; "최신순으로 되돌리기" at the top resets it.
-  - **Delete a card (✕)** — hovering a card reveals ✕, which deletes the chart PNG (and its thumbnail) on the server. Only `*.png` files directly under `chart/` are eligible; since the server is unauthenticated, anyone on the same network can delete, so set `WEBCHART_ALLOW_DELETE=0` on an untrusted network (the button disappears too).
+  - **Delete a card (✕)** — hovering a card reveals ✕, which deletes the chart PNG (and its thumbnail) on the server. Only `*.png` files directly under `chart/` are eligible. Deletion is **disabled by default** (`False`, button hidden); set `WEBCHART_ALLOW_DELETE=1` to opt in (enforces same-origin / `Host` / `Sec-Fetch-Site` checks, plus loopback-only clients when bound locally).
   - To serve charts on their own, run `python tools/web_server.py`.
   - **Batch generation (`[3]-7`)** — charts for the selected stocks land in the gallery one after another. Without the web dashboard, no viewer is opened; only the `chart/` location is printed.
   - The server **stays up while charts are being rendered** (it is a thread in the same process). It used to be stopped and restarted around rendering, which only made sense while it was a separate process being reclaimed for memory.

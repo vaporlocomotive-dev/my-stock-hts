@@ -29,6 +29,12 @@ def _api():
     import api
     return api
 
+def _has_tv_screener():
+    import importlib.util
+    import sys as _sys
+    return "tradingview_screener" in _sys.modules or importlib.util.find_spec("tradingview_screener") is not None
+
+
 def _overseas_tv_fallback_price(code, fast_info_ttl=3.0):
     """해외 현재가: KIS/토스 조회 실패 시 TradingView 시세로 폴백한다.
     성공 시 KIS get_current_price_data 형태({rt_cd:'0', output:{...}})를, 실패 시 None을 반환한다.
@@ -36,7 +42,10 @@ def _overseas_tv_fallback_price(code, fast_info_ttl=3.0):
     (yfinance는 장외가 미제공이라 src=='tv'만 채택. mode 1/2/3 공통 폴백 경로)
     """
     try:
-        fi = _api().get_yf_fast_info(code, ttl=fast_info_ttl)
+        try:
+            fi = _api().get_yf_fast_info(code, ttl=fast_info_ttl, tv_only=True)
+        except TypeError:
+            fi = _api().get_yf_fast_info(code, ttl=fast_info_ttl)
         if fi and fi.get('src') == 'tv' and fi.get('last_price'):
             last_v = float(fi['last_price'])
             prev_v = fi.get('regular_market_previous_close')
@@ -353,7 +362,11 @@ def get_daily_short_selling(code: str, limit: int = 30):
     """국내 주식 기간별 공매도 추이 조회 (최근 limit일치)"""
     if config.session.is_toss:
         from brokers import toss_api
-        return toss_api.get_short_selling(code, count=limit)
+        try:
+            return toss_api.get_short_selling(code, count=limit)
+        except Exception as e:
+            logger.debug(f"[Toss] get_daily_short_selling 에러: {e}")
+            return []
 
     url_path = "/uapi/domestic-stock/v1/quotations/daily-short-sale"
     tr_id = "FHPST04830000"
@@ -638,6 +651,8 @@ def _tv_overseas_fundamentals(code):
         없으면(적자 기업은 EPS<0이라 TV가 None 반환) 주가/|EPS|로 직접 계산한다.
         (KIS는 적자 종목도 EPS 절댓값 기준 양수 PER을 표기 — 역산으로 확인)
     """
+    if not _has_tv_screener():
+        return {}
     try:
         from tradingview_screener import Query, Column
         q = (Query()
@@ -693,7 +708,23 @@ def fetch_overseas_detail_price(code, excd):
         cached = _api()._get_micro_cache(cache_key, ttl=300.0)  # 펀더멘털은 일단위 변동 → 5분 캐시
         if cached is not None:
             return cached
-        data = _tv_overseas_fundamentals(code)
+        data = _api()._tv_overseas_fundamentals(code)
+        if not data:
+            try:
+                info = _api().yf_ticker_call(code, lambda t: t.info) or {}
+                out = {}
+                per = info.get('trailingPE')
+                if per is not None and pd.notna(per) and float(per) != 0:
+                    out['perx'] = f"{float(per):.2f}"
+                pbr = info.get('priceToBook')
+                if pbr is not None and pd.notna(pbr) and float(pbr) != 0:
+                    out['pbrx'] = f"{float(pbr):.2f}"
+                shar = info.get('sharesOutstanding')
+                if shar is not None and pd.notna(shar) and float(shar) > 0:
+                    out['shar'] = float(shar)
+                data = out
+            except Exception as e:
+                logger.debug(f"[API] 해외 펀더멘털 yfinance 폴백 실패({code}): {e}")
         #  [Fix 2026-09-05] 실패/미매칭({})은 굳히지 않는다. 같은 함수의 KIS 분기는
         #   h52p 가 유효할 때만 캐시하는데(아래) 이쪽만 무조건 넣어, TradingView 가 한 번
         #   흔들리면 그 종목의 PER/PBR/상장주수가 5분간 '없음'으로 굳었다.
@@ -780,7 +811,11 @@ def fetch_buyable_quantity(stock_code, price):
         from modules import paper_broker
         if not price or float(price) <= 0:
             return 0
-        return int(paper_broker.get_cash() * 0.998 / float(price))
+        with paper_broker._lock:
+            if paper_broker.fault_model_enabled():
+                paper_broker._advance_orders()
+            avail = max(0.0, float(paper_broker.get_cash()) - float(paper_broker._reserved_cash()))
+        return int(avail * 0.998 / float(price))
     if config.session.is_toss:
         return _api()._toss_buyable_qty(stock_code, price, "KRW")
     # [수정] 컨텍스트에 따른 계좌번호 선택
@@ -817,9 +852,13 @@ def fetch_sellable_quantity(stock_code):
     #  손절·트레일링·점수매도가 전부 죽으므로 청산 검증 자체가 성립하지 않는다.
     if _api()._paper_active():
         from modules import paper_broker
-        for p in paper_broker.get_positions():
-            if p["code"] == stock_code:
-                return int(p["qty"])
+        with paper_broker._lock:
+            if paper_broker.fault_model_enabled():
+                paper_broker._advance_orders()
+            open_sell = paper_broker._open_sell_qty()
+            for p in paper_broker.get_positions():
+                if p["code"] == stock_code:
+                    return max(0, int(p["qty"]) - int(open_sell.get(stock_code, 0)))
         return 0
     if config.session.is_toss:
         return _api()._toss_sellable_qty(stock_code)
@@ -921,19 +960,40 @@ def resolve_overseas_exchange(code):
     if not config.session.is_toss:
         return find_best_exchange_code(code)
     try:
-        from tradingview_screener import Query
-        q = Query().set_markets('america').select('close')
-        q.query['filter'] = [{'left': 'name', 'operation': 'equal', 'right': code}]
-        q.query.pop('filter2', None)
-        _, df = q.get_scanner_data()
-        if df is not None and not df.empty:
-            tv_ex = str(df.iloc[0]['ticker']).split(':')[0]
-            excd = {"NASDAQ": "NAS", "NYSE": "NYS", "AMEX": "AMS"}.get(tv_ex)
+        from brokers import toss_api
+        stock = toss_api.get_stock(code)
+        if isinstance(stock, dict):
+            excd = _api().us_excd_normalize(stock.get('market') or stock.get('exchange'))
             if excd:
                 config.session.update_cache_and_save(code, excd)
                 return excd
     except Exception as e:
-        logger.debug(f"[TV] 거래소 판별 실패({code}): {e}")
+        logger.debug(f"[Toss] 거래소 판별 실패({code}): {e}")
+    if _has_tv_screener():
+        try:
+            from tradingview_screener import Query
+            q = Query().set_markets('america').select('close')
+            q.query['filter'] = [{'left': 'name', 'operation': 'equal', 'right': code}]
+            q.query.pop('filter2', None)
+            _, df = q.get_scanner_data()
+            if df is not None and not df.empty:
+                tv_ex = str(df.iloc[0]['ticker']).split(':')[0]
+                excd = {"NASDAQ": "NAS", "NYSE": "NYS", "AMEX": "AMS"}.get(tv_ex)
+                if excd:
+                    config.session.update_cache_and_save(code, excd)
+                    return excd
+        except Exception as e:
+            logger.debug(f"[TV] 거래소 판별 실패({code}): {e}")
+    try:
+        yf_ex = _api().yf_ticker_call(code, lambda t: getattr(t.fast_info, 'exchange', None))
+        excd = {"NMS": "NAS", "NGM": "NAS", "NCM": "NAS", "NYQ": "NYS", "ASE": "AMS", "PCX": "AMS"}.get(
+            str(yf_ex or "").upper()
+        )
+        if excd:
+            config.session.update_cache_and_save(code, excd)
+            return excd
+    except Exception as e:
+        logger.debug(f"[YF] 거래소 판별 실패({code}): {e}")
     return None
 
 def find_best_exchange_code(stock_code):

@@ -498,6 +498,11 @@ class TelegramCommander:
             self._send_reply("⚠️ 큐레이션 실행 중 오류가 발생했습니다.")
 
     def _cmd_scan(self, args):
+        import importlib.util
+        import sys as _sys
+        if "tradingview_screener" not in _sys.modules and importlib.util.find_spec("tradingview_screener") is None:
+            self._send_reply("⚠️ tradingview-screener 라이브러리가 설치되지 않았습니다. (2026-11-30 부로 PyPI 에서 중단/제거되어 기존 환경에 설치된 경우에만 동작합니다.)")
+            return None
         self._send_reply("⏳ [TradingView Screener] 시장을 스캔 중입니다. 잠시만 기다려주세요...")
         bot_executor.submit(self._execute_scan, args)
         return None
@@ -507,7 +512,7 @@ class TelegramCommander:
             from tradingview_screener import Query, Column
             import pandas as pd
         except ImportError:
-            self._send_reply("⚠️ tradingview-screener 라이브러리가 설치되지 않았습니다. 터미널에서 pip install tradingview-screener 명령어를 실행해주세요.")
+            self._send_reply("⚠️ tradingview-screener 라이브러리가 설치되지 않았습니다. (2026-11-30 부로 PyPI 에서 중단/제거되어 기존 환경에 설치된 경우에만 동작합니다.)")
             return
 
         market = "korea"
@@ -2300,7 +2305,7 @@ class TelegramCommander:
             chart.generate_visual_chart(code, name, is_overseas, open_file=False, dpi=100, quiet=True, period_type=period_type)
             
             # 파일 경로 추론
-            safe_code = re.sub(r'[=\-\.\^]', '', code)
+            safe_code = re.sub(r'[^A-Za-z0-9_]', '', str(code))
             filename = f"analysis_{safe_code}_{period_type}.png"
             file_path = os.path.join(config.CHART_DIR, filename)
             
@@ -2437,10 +2442,12 @@ class TelegramCommander:
         status_text = "실행 중" if self.trader.is_running else "중지됨"
         
         target_cano = config.session.auto_cano
-        # [수정] 토스/모의는 단일계좌(시스템 트레이딩 계좌 = 기본 계좌). is_toss를 먼저 분기.
-        if config.session.is_toss:
+        # [수정] 가상투자/토스/실전 분기. 종전엔 두 번째 if가 첫 번째 if(토스)를 덮어썼다.
+        if getattr(config.session, "is_paper", False):
+            acc_label = "가상투자"
+        elif config.session.is_toss:
             acc_label = "토스"
-        if config.session.auto_cano:
+        elif config.session.auto_cano:
             acc_label = "자동"
         else:
             acc_label = "실전"

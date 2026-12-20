@@ -258,15 +258,17 @@ def _fast_info_via_tvdatafeed(tv_symbol):
 _YF_FI_STALE_GRACE_SEC = 900
 
 
-def get_yf_fast_info(code, ttl=60.0):
+def get_yf_fast_info(code, ttl=60.0, tv_only=False):
     """단건 시세 조회 (캐싱 포함).
 
     순서: 마이크로 캐시 → TV 스크리너(미국 주식) → yfinance fast_info
           → tvDatafeed(TV 매핑 심볼) → 유예시간 내 직전 성공값(stale-if-error).
+    tv_only=True 이면 TradingView 캐시/조회만 허용하고 yfinance 네트워크 호출을 생략한다.
     """
     cache_key = f"yf_fi_{code}"
     cached = _get_micro_cache(cache_key, ttl=ttl) # [수정] 상황에 맞게 TTL 조절 가능토록 인자 추가
-    if cached: return cached
+    if cached and (not tv_only or cached.get('src') == 'tv'):
+        return cached
 
     tv_exact_symbol = YF_TO_TV_EXACT.get(code)
     is_special_ticker = any(c in code for c in ['^', '=', '-', '.'])
@@ -274,7 +276,16 @@ def get_yf_fast_info(code, ttl=60.0):
     # 1. TradingView Screener 조회 — 미국 개별 주식 전용.
     #    (매핑 심볼(지수·선물·환율)은 스캐너 유니버스에 없어 아래 tvDatafeed 폴백이 담당한다)
     if not is_special_ticker:
+        import importlib.util
+        import sys as _sys
+        has_tv = ("tradingview_screener" in _sys.modules
+                  or importlib.util.find_spec("tradingview_screener") is not None)
+        if not has_tv:
+            if tv_only:
+                return None
         try:
+            if not has_tv:
+                raise ImportError("tradingview_screener not installed")
             from tradingview_screener import Query, Column
             _, df = Query().set_markets('america').select('close', 'change_abs', 'volume', 'High.52Week', 'premarket_close', 'postmarket_close').where(Column('name') == code).limit(1).get_scanner_data()
 
@@ -329,6 +340,9 @@ def get_yf_fast_info(code, ttl=60.0):
         except Exception as e:
             #  조용히 넘기면 '왜 TV 가 아니라 yfinance 값이 나왔는가'를 추적할 수 없다.
             logger.debug(f"[TV Screener] {code} 조회/검증 실패 → 다음 소스로: {e}")
+
+    if tv_only:
+        return None
 
     # 2. yfinance
     try:

@@ -671,7 +671,7 @@ def generate_visual_chart(code, name, is_overseas, open_file=True, dpi=None, qui
         ax1.set_xlim(right=(len(df) - 1) + max(len(df) * _right_pad, 4))
 
         plt.tight_layout()
-        safe_code = re.sub(r'[=\-\.\^]', '', code)
+        safe_code = re.sub(r'[^A-Za-z0-9_]', '', str(code))
         file_name = f"analysis_{safe_code}_{period_type}.png"
         file_path = os.path.join(config.CHART_DIR, file_name)
         plt.savefig(file_path, dpi=dpi)
@@ -738,7 +738,7 @@ def generate_monte_carlo_histogram(returns, name, code, open_file=True):
     #   쓰이므로 파일이 늘수록 인덱스 생성도 함께 무거워지고, chart/ 는 지우기 전까지
     #   줄지 않는다. 분석 차트(analysis_{code}_{period})와 같은 규약으로 맞춰 **종목당
     #   한 장**만 두고 다시 그릴 때 덮어쓴다.
-    safe_code = re.sub(r'[=\-\.\^]', '', code)
+    safe_code = re.sub(r'[^A-Za-z0-9_]', '', str(code))
     file_name = f"mc_dist_{safe_code}.png"
     file_path = os.path.join(config.CHART_DIR, file_name)
 

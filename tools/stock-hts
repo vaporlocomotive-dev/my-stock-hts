@@ -10,6 +10,11 @@ cd "$PROJECT_ROOT" || exit 1
 # 파라미터 저장 (예: --mode 2 --auto)
 ARGS="$@"
 
+# 이미 세션이 떠 있으면 중복 생성하지 않고 그대로 연결한다.
+if tmux has-session -t stock-hts 2>/dev/null; then
+    exec tmux attach-session -t stock-hts
+fi
+
 # 1. 세션 생성 (System Trading - 첫 번째 윈도우)
 # 참고: ~/.htsrc 는 사용자 홈 디렉토리를 참조하도록 변경 (없어도 에러 메시지 무시)
 tmux new-session -d -s stock-hts -n "System Trading" "bash -c \"source ~/.htsrc 2>/dev/null; cd '$PROJECT_ROOT' && ./run.sh $ARGS; echo 'Process exited. Press Enter to close...'; read\""

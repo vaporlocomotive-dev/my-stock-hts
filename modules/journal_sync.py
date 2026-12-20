@@ -719,19 +719,43 @@ def enqueue(cursor, trade, quiet=False, backlog=False, resend=False):
     return True
 
 
+def _run_db(fn):
+    """DBProxy(DBWorker 스레드) 위에서 fn(conn)을 실행한다. raw DBManager·테스트 스텁은 락 아래 실행."""
+    from modules import db_manager
+    db = db_manager.db
+
+    def _exec(conn):
+        try:
+            return fn(conn)
+        except Exception:
+            if getattr(conn, 'in_transaction', False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+
+    if hasattr(db, 'execute_custom'):
+        return db.execute_custom(lambda: _exec(db._real_db._get_conn()))
+    lock = getattr(db, 'lock', None)
+    if lock is not None:
+        with lock:
+            return _exec(db._get_conn())
+    return _exec(db._get_conn())
+
+
 def enqueue_standalone(trade):
     """자체 커넥션으로 적재 (백필·수동 재전송 등 트랜잭션 밖에서 쓰는 경로)."""
-    from modules import db_manager
-    with db_manager.db.lock:
-        conn = db_manager.db._get_conn()
-        try:
+    try:
+        def _op(conn):
             queued = enqueue(conn.cursor(), trade)
             if queued:
                 conn.commit()
             return queued
-        except Exception as e:
-            logger.warning(f"[Journal] 큐 적재 실패: {e}")
-            return False
+        return _run_db(_op)
+    except Exception as e:
+        logger.warning(f"[Journal] 큐 적재 실패: {e}")
+        return False
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -854,28 +878,28 @@ _BACKOFF_SQL = (f"min({_BACKOFF_BASE_SEC} * (1 << min(COALESCE(attempts, 0), "
 
 def _fetch_pending(limit=_BATCH_SIZE):
     """지금 보낼 수 있는 대기 행. 백오프 중이거나 dead-letter 된 행은 제외된다."""
-    from modules import db_manager
     now_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
     try:
-        conn = db_manager.db._get_conn()
-        cursor = conn.cursor()
-        # last_attempt_at 과 now_str 은 둘 다 KST 무오프셋 문자열이라 strftime('%s')
-        # 이 양쪽을 똑같이 UTC 로 간주한다 — 차이값은 그대로 정확하다.
-        # CAST 는 생략하면 안 된다. strftime 은 TEXT 를 돌려주는데 SQLite 는 숫자를
-        # 언제나 텍스트보다 작다고 보므로, 캐스팅 없이 비교하면 백오프가 통째로
-        # 무력화되어 죽은 서버에 매 순회 재요청을 때린다.
-        # is_backlog 를 먼저 정렬한다. 재동기화로 1년치를 밀어 넣으면 그 뒤에 난
-        # 실시간 체결이 backlog 전체 뒤에 줄을 서서 몇 분씩 밀린다. 유지보수
-        # 작업이 실시간 경로 앞에 서면 안 된다.
-        cursor.execute(
-            "SELECT id, exec_id, payload, attempts, last_attempt_at FROM journal_outbox "
-            "WHERE synced_at IS NULL AND dead_at IS NULL "
-            "  AND COALESCE(needs_patch, 0) = 0 "
-            "  AND (last_attempt_at IS NULL "
-            f"      OR CAST(strftime('%s', last_attempt_at) AS INTEGER) + {_BACKOFF_SQL} "
-            "          <= CAST(strftime('%s', ?) AS INTEGER)) "
-            "ORDER BY COALESCE(is_backlog, 0), id LIMIT ?", (now_str, limit))
-        return cursor.fetchall()
+        def _op(conn):
+            cursor = conn.cursor()
+            # last_attempt_at 과 now_str 은 둘 다 KST 무오프셋 문자열이라 strftime('%s')
+            # 이 양쪽을 똑같이 UTC 로 간주한다 — 차이값은 그대로 정확하다.
+            # CAST 는 생략하면 안 된다. strftime 은 TEXT 를 돌려주는데 SQLite 는 숫자를
+            # 언제나 텍스트보다 작다고 보므로, 캐스팅 없이 비교하면 백오프가 통째로
+            # 무력화되어 죽은 서버에 매 순회 재요청을 때린다.
+            # is_backlog 를 먼저 정렬한다. 재동기화로 1년치를 밀어 넣으면 그 뒤에 난
+            # 실시간 체결이 backlog 전체 뒤에 줄을 서서 몇 분씩 밀린다. 유지보수
+            # 작업이 실시간 경로 앞에 서면 안 된다.
+            cursor.execute(
+                "SELECT id, exec_id, payload, attempts, last_attempt_at FROM journal_outbox "
+                "WHERE synced_at IS NULL AND dead_at IS NULL "
+                "  AND COALESCE(needs_patch, 0) = 0 "
+                "  AND (last_attempt_at IS NULL "
+                f"      OR CAST(strftime('%s', last_attempt_at) AS INTEGER) + {_BACKOFF_SQL} "
+                "          <= CAST(strftime('%s', ?) AS INTEGER)) "
+                "ORDER BY COALESCE(is_backlog, 0), id LIMIT ?", (now_str, limit))
+            return cursor.fetchall()
+        return _run_db(_op)
     except Exception as e:
         logger.warning(f"[Journal] 대기열 조회 실패: {e}")
         return []
@@ -890,13 +914,12 @@ def _mark_result(results_by_id, now_str):
     정상 건까지 영영 나가지 못한다**(head-of-line blocking). 반대로 통신 실패까지
     세면 웹서버가 오래 죽어 있을 때 멀쩡한 대기열이 통째로 폐기된다.
     """
-    from modules import db_manager
     if not results_by_id:
         return
     buried = []
-    with db_manager.db.lock:
-        try:
-            conn = db_manager.db._get_conn()
+    try:
+        def _op(conn):
+            local_buried = []
             cursor = conn.cursor()
             for outbox_id, mark in results_by_id.items():
                 synced, remote_id, error, rejected = mark
@@ -926,10 +949,12 @@ def _mark_result(results_by_id, now_str):
                     "WHERE id = ? AND dead_at IS NULL AND COALESCE(reject_count, 0) >= ?",
                     (now_str, outbox_id, _MAX_REJECTS))
                 if cursor.rowcount:
-                    buried.append((outbox_id, error))
+                    local_buried.append((outbox_id, error))
             conn.commit()
-        except Exception as e:
-            logger.warning(f"[Journal] 대기열 갱신 실패: {e}")
+            return local_buried
+        buried = _run_db(_op) or []
+    except Exception as e:
+        logger.warning(f"[Journal] 대기열 갱신 실패: {e}")
 
     for outbox_id, error in buried:
         # 운용자가 알아채야 하는 상황이다 — 이 체결은 자동으로는 더 이상 나가지 않는다.
@@ -1041,12 +1066,12 @@ def _send_batch(payloads, outbox_ids, exec_ids):
 
 def _opening_marker(account):
     """이 계좌의 기초잔고를 이미 보냈는가."""
-    from modules import db_manager
     try:
-        conn = db_manager.db._get_conn()
-        row = conn.execute("SELECT sent_at FROM journal_opening WHERE account = ?",
-                           (account,)).fetchone()
-        return bool(row and row['sent_at'])
+        def _op(conn):
+            row = conn.execute("SELECT sent_at FROM journal_opening WHERE account = ?",
+                               (account,)).fetchone()
+            return bool(row and row['sent_at'])
+        return _run_db(_op)
     except Exception as e:
         # 표시를 못 읽으면 **보낸 것으로 친다**. 두 번 보내면 없는 매수가 생겨
         # 보유 수량이 부풀지만, 안 보내면 경고 한 줄로 끝난다.
@@ -1055,16 +1080,15 @@ def _opening_marker(account):
 
 
 def _mark_opening_sent(account, as_of, count):
-    from modules import db_manager
     try:
-        with db_manager.db.lock:
-            conn = db_manager.db._get_conn()
+        def _op(conn):
             conn.execute(
                 "INSERT INTO journal_opening (account, as_of, sent_at, count) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT(account) DO UPDATE SET "
                 "  as_of = excluded.as_of, sent_at = excluded.sent_at, count = excluded.count",
                 (account, as_of, datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S'), count))
             conn.commit()
+        _run_db(_op)
     except Exception as e:
         logger.warning(f"[Journal] 기초잔고 표시 기록 실패 — 다음 기동에 또 보낼 수 있습니다: {e}")
 
@@ -1080,19 +1104,19 @@ def _codes_with_local_buys():
     (기록은 있는데 백필 범위를 벗어나 끝내 안 올라가는 종목은 씨앗을 못 받는다.
      덜 심는 쪽이 두 번 심는 쪽보다 낫다 — 잘못된 매수는 되돌리기 어렵다.)
     """
-    from modules import db_manager
     try:
-        conn = db_manager.db._get_conn()
-        rows = conn.execute(
-            "SELECT DISTINCT code FROM trades WHERE order_status IN "
-            f"({','.join('?' * len(_SYNCABLE_STATUS))}) AND type LIKE '%매수%'",
-            tuple(_SYNCABLE_STATUS)).fetchall()
-        codes = {(r['code'] or '').strip().upper() for r in rows}
-        rows = conn.execute(
-            "SELECT DISTINCT code FROM trades WHERE order_status IN "
-            f"({','.join('?' * len(_SYNCABLE_STATUS))}) AND type LIKE '%buy%'",
-            tuple(_SYNCABLE_STATUS)).fetchall()
-        return codes | {(r['code'] or '').strip().upper() for r in rows}
+        def _op(conn):
+            ph = ','.join('?' * len(_SYNCABLE_STATUS))
+            params = tuple(_SYNCABLE_STATUS)
+            rows_kr = conn.execute(
+                f"SELECT DISTINCT code FROM trades WHERE order_status IN ({ph}) AND type LIKE '%매수%'",
+                params).fetchall()
+            rows_en = conn.execute(
+                f"SELECT DISTINCT code FROM trades WHERE order_status IN ({ph}) AND type LIKE '%buy%'",
+                params).fetchall()
+            return rows_kr + rows_en
+        rows = _run_db(_op)
+        return {(r['code'] or '').strip().upper() for r in rows}
     except Exception as e:
         # 못 읽으면 전량 제외 — 무엇이 이미 기록됐는지 모르는 채로 씨를 뿌리면 안 된다.
         logger.warning(f"[Journal] 기존 매수 기록 조회 실패 — 기초잔고를 건너뜁니다: {e}")
@@ -1240,20 +1264,20 @@ _PATCHABLE_FIELDS = (
 
 def _fetch_corrections(limit=_BATCH_SIZE):
     """PATCH 로 보내야 하는 정정 행. 백오프·dead-letter 는 대기열과 같은 규칙."""
-    from modules import db_manager
     now_str = datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')
     try:
-        conn = db_manager.db._get_conn()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT id, exec_id, payload, remote_id FROM journal_outbox "
-            "WHERE synced_at IS NULL AND dead_at IS NULL "
-            "  AND COALESCE(needs_patch, 0) = 1 AND remote_id IS NOT NULL "
-            "  AND (last_attempt_at IS NULL "
-            f"      OR CAST(strftime('%s', last_attempt_at) AS INTEGER) + {_BACKOFF_SQL} "
-            "          <= CAST(strftime('%s', ?) AS INTEGER)) "
-            "ORDER BY id LIMIT ?", (now_str, limit))
-        return cursor.fetchall()
+        def _op(conn):
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, exec_id, payload, remote_id FROM journal_outbox "
+                "WHERE synced_at IS NULL AND dead_at IS NULL "
+                "  AND COALESCE(needs_patch, 0) = 1 AND remote_id IS NOT NULL "
+                "  AND (last_attempt_at IS NULL "
+                f"      OR CAST(strftime('%s', last_attempt_at) AS INTEGER) + {_BACKOFF_SQL} "
+                "          <= CAST(strftime('%s', ?) AS INTEGER)) "
+                "ORDER BY id LIMIT ?", (now_str, limit))
+            return cursor.fetchall()
+        return _run_db(_op)
     except Exception as e:
         logger.warning(f"[Journal] 정정 대기열 조회 실패: {e}")
         return []
@@ -1266,13 +1290,12 @@ def _clear_patch_flag(outbox_id):
     없는 기록이 된 경우다. 정정분을 삼키는 것보다 다시 올리는 편이 낫다:
     로컬 체결 기록이 원본이고, 재동기화(resync)가 하려는 일도 정확히 그것이다.
     """
-    from modules import db_manager
     try:
-        with db_manager.db.lock:
-            conn = db_manager.db._get_conn()
+        def _op(conn):
             conn.execute("UPDATE journal_outbox SET needs_patch = 0, remote_id = NULL "
                          "WHERE id = ?", (outbox_id,))
             conn.commit()
+        _run_db(_op)
     except Exception as e:
         logger.warning(f"[Journal] 정정 플래그 해제 실패(outbox#{outbox_id}): {e}")
 
@@ -1476,25 +1499,25 @@ def notify_shutdown(status='stopped', message=None):
 
 def pending_count():
     """미전송 건수 (메뉴/상태 표시용). dead-letter 된 행은 제외한다."""
-    from modules import db_manager
     try:
-        conn = db_manager.db._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM journal_outbox "
-                       "WHERE synced_at IS NULL AND dead_at IS NULL")
-        return cursor.fetchone()[0]
+        def _op(conn):
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM journal_outbox "
+                           "WHERE synced_at IS NULL AND dead_at IS NULL")
+            return cursor.fetchone()[0]
+        return _run_db(_op)
     except Exception:
         return 0
 
 
 def dead_count():
     """전송을 포기한 건수. 0이 아니면 운용자가 원인을 봐야 한다."""
-    from modules import db_manager
     try:
-        conn = db_manager.db._get_conn()
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM journal_outbox WHERE dead_at IS NOT NULL")
-        return cursor.fetchone()[0]
+        def _op(conn):
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM journal_outbox WHERE dead_at IS NOT NULL")
+            return cursor.fetchone()[0]
+        return _run_db(_op)
     except Exception:
         return 0
 
@@ -1513,20 +1536,20 @@ def purge_synced(days=_RETENTION_DAYS):
     VACUUM 은 하지 않는다. 라파에서 수십 MB DB 를 VACUUM 하면 그동안 쓰기가
     통째로 막히고, 어차피 SQLite 가 빈 페이지를 재사용하므로 실익이 없다.
     """
-    from modules import db_manager
     cutoff = (datetime.now(KST) - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
-    with db_manager.db.lock:
-        try:
-            conn = db_manager.db._get_conn()
+    try:
+        def _op(conn):
             cursor = conn.cursor()
             cursor.execute(
                 "DELETE FROM journal_outbox "
                 "WHERE synced_at IS NOT NULL AND synced_at < ?", (cutoff,))
-            removed = cursor.rowcount or 0
+            local_removed = cursor.rowcount or 0
             conn.commit()
-        except Exception as e:
-            logger.warning(f"[Journal] 대기열 정리 실패: {e}")
-            return 0
+            return local_removed
+        removed = _run_db(_op)
+    except Exception as e:
+        logger.warning(f"[Journal] 대기열 정리 실패: {e}")
+        return 0
     if removed:
         logger.info(f"[Journal] 전송 완료 {removed}건 정리 ({days}일 경과분)")
     return removed
@@ -1604,10 +1627,9 @@ def _local_fills_between(cursor, since_str, until_str, limit):
 
 def _local_fills_since(since_str, limit=_BACKFILL_MAX_ROWS):
     """`since_str` 이후의 로컬 체결 기록. 오래된 것부터."""
-    from modules import db_manager
     try:
-        conn = db_manager.db._get_conn()
-        return _local_fills_between(conn.cursor(), since_str, '9999-12-31 23:59:59', limit)
+        return _run_db(lambda conn: _local_fills_between(
+            conn.cursor(), since_str, '9999-12-31 23:59:59', limit))
     except Exception as e:
         logger.warning(f"[Journal] 로컬 체결 조회 실패: {e}")
         return []
@@ -1631,22 +1653,22 @@ def backfill_once():
     if not rows:
         return 0, 0
 
-    from modules import db_manager
-    queued = 0
-    with db_manager.db.lock:
-        try:
-            conn = db_manager.db._get_conn()
+    try:
+        def _op(conn):
+            local_queued = 0
             cursor = conn.cursor()
             for trade in rows:
                 # quiet=True: 수백 건을 훑으므로 건별 로그는 남기지 않는다.
                 #  enqueue 가 True 를 돌려준 직후의 rowcount 는 방금 실행한
                 #  INSERT OR IGNORE 의 결과라, 1이면 큐에 없던 신규 건이다.
                 if enqueue(cursor, trade, quiet=True) and cursor.rowcount:
-                    queued += 1
+                    local_queued += 1
             conn.commit()
-        except Exception as e:
-            logger.warning(f"[Journal] 백필 적재 실패: {e}")
-            return 0, len(rows)
+            return local_queued
+        queued = _run_db(_op)
+    except Exception as e:
+        logger.warning(f"[Journal] 백필 적재 실패: {e}")
+        return 0, len(rows)
 
     if queued:
         # 정상 경로가 놓친 체결이 있었다는 뜻이다 — 조용히 넘기면 안 된다.
@@ -1702,9 +1724,9 @@ def resync_once(date_from=None, date_to=None):
     until = _parse_command_date(date_to, '9999-12-31 23:59:59', end_of_day=True)
 
     queued = scanned = 0
-    with db_manager.db.lock:
-        try:
-            conn = db_manager.db._get_conn()
+    try:
+        def _op(conn):
+            local_queued = local_scanned = 0
             cursor = conn.cursor()
             # 라파 메모리를 지키려 한 번에 다 읽지 않고 끊어서 훑는다. 범위를
             # 소진할 때까지 계속한다 — 1년을 눌렀는데 중간에 잘리면 그게 더 나쁘다.
@@ -1714,20 +1736,22 @@ def resync_once(date_from=None, date_to=None):
                 if not rows:
                     break
                 for trade in rows:
-                    scanned += 1
+                    local_scanned += 1
                     # resend=True: 큐에 없으면 새로 넣고, 있으면 페이로드를 다시
                     #  만들어 덮은 뒤 전송 대기로 되돌린다. 저장된 JSON 을 그대로
                     #  다시 보내면 그동안 고친 표현이 반영되지 않는다.
                     if enqueue(cursor, trade, quiet=True, backlog=True, resend=True):
-                        queued += cursor.rowcount   # dead-letter 행은 0 이 나온다
+                        local_queued += cursor.rowcount   # dead-letter 행은 0 이 나온다
                 last_time = str(rows[-1].get('time') or '')
                 if len(rows) < _BACKFILL_MAX_ROWS or last_time <= cutoff:
                     break                     # 다 훑었거나 더 진전이 없다
                 cutoff = last_time
             conn.commit()
-        except Exception as e:
-            logger.warning(f"[Journal] 재동기화 적재 실패: {e}")
-            return 0, scanned
+            return local_queued, local_scanned
+        queued, scanned = _run_db(_op)
+    except Exception as e:
+        logger.warning(f"[Journal] 재동기화 적재 실패: {e}")
+        return 0, scanned
 
     logger.info(f"[Journal] 재동기화 — {queued}건 재전송 대기 "
                 f"(스캔 {scanned}건, {since} ~ {date_to or '현재'})")

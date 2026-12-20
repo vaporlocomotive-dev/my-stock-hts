@@ -150,16 +150,17 @@ def is_us_holiday_on(date_str):
         return _remember_holiday(cache_key, True, confirmed=True)
 
     # [추가] 토스 모드일 경우 토스 API의 market-calendar 이용
-    is_today = date_str == datetime.now().strftime("%Y%m%d")
+    et_today = now_us_eastern().strftime("%Y%m%d")
+    is_today = date_str in (et_today, datetime.now().strftime("%Y%m%d"))
     asked_authority = True     # 물어볼 권위가 없었으면(=라이브러리가 정본) 확정으로 본다
     if config.session.is_toss and is_today:
         from brokers import toss_api
         asked_authority = False
         try:
-            today_formatted = datetime.now().strftime("%Y-%m-%d")
-            res = toss_api.get_market_calendar("US", today_formatted)
-            if res and res.get('today'):
-                today_info = res['today']
+            query_date = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
+            res = toss_api.get_market_calendar("US", query_date)
+            today_info = (res or {}).get('today')
+            if today_info and (not today_info.get('date') or str(today_info.get('date')).replace('-', '') == date_str):
                 has_market = any(k in today_info and today_info[k] is not None for k in ['dayMarket', 'preMarket', 'regularMarket', 'afterMarket'])
                 is_holiday = not has_market
                 return _remember_holiday(cache_key, is_holiday, confirmed=True)

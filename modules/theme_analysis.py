@@ -396,7 +396,8 @@ def _get_macro_context_str():
         try:
             # 1. 국내 지수는 KIS API 우선 활용
             if name in ["코스피", "코스피200", "코스닥", "코스닥150"]:
-                m_type = "KOSPI" if "코스피" in name else "KOSDAQ"
+                from modules import market as _market
+                m_type = _market.DOMESTIC_INDEX_SOURCE_MAP.get(name) or ("KOSPI" if "코스피" in name else "KOSDAQ")
                 df = analysis.get_domestic_index_data(m_type)
                 if df is not None and not df.empty:
                     curr = float(df.iloc[-1]['close'])
@@ -1668,7 +1669,7 @@ def _run_tradingview_screener():
         from modules import analysis
     except ImportError:
         config.console.print("\n[red]※ tradingview-screener 라이브러리가 설치되지 않았습니다.[/red]")
-        config.console.print("[dim]명령어: pip install tradingview-screener[/dim]")
+        config.console.print("[dim]참고: tradingview-screener 는 2026-11-30 부로 PyPI 에서 중단/제거(404)되어 기존 환경 휠/백업으로만 설치할 수 있습니다.[/dim]")
         return
 
     menu_items = [

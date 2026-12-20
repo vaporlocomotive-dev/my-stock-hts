@@ -297,7 +297,8 @@ def _show_members(code, sector_name, members, watch, held, limit=20):
         config.console.print(f"[yellow]{sector_name}: 종목 마스터에 이 업종 코드를 가진 종목이 없습니다.[/yellow]")
         return
     top = stocks[:limit]
-    quotes = api.get_multi_current_prices([c for c, _, _ in top]) or {}
+    raw_quotes = api.get_multi_current_prices([c for c, _, _ in top])
+    quotes = raw_quotes if raw_quotes is not None else {}
     table = Table(title=f"{sector_name} 구성 종목 (시가총액순 상위 {len(top)}/{len(stocks)})",
                   title_justify="left", box=box.SIMPLE_HEAVY, header_style="bold")
     table.add_column("#", justify="right", width=3)

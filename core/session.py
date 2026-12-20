@@ -184,7 +184,7 @@ class SessionManager:
         # 2. 모드 설정 (CLI 인자 -> 사용자 입력)
         if mode is None:
             _config().console.print("\n접속할 서버를 선택하세요:")
-            _config().console.print("[1] 가상투자 (KIS Paper Trading)")
+            _config().console.print("[1] 가상투자 (Paper Trading)")
             _config().console.print("[2] 한투증권 (KIS Real Trading)")
             _config().console.print("[3] 토스증권 (Toss Real Trading)")
             mode = Prompt.ask("\n선택 (종료: q)", choices=["1", "2", "3", "q"], default="1")
@@ -199,23 +199,46 @@ class SessionManager:
         #  (config.py 모드별 설정 프로필 주석 참조).
         _config().set_config_profile(_config().profile_for_mode(mode))
 
-        if mode == '1':
-            # [가상투자] KIS 실전 서버에서 '시세만' 받고, 잔고·예수금·주문은 paper_broker의
-            #  가상 계좌로 대체한다. 실주문은 api.place_order 최상단 하드 가드가 원천 차단한다.
-            #
-            #  [왜 KIS인가] 종전에는 토스를 썼는데, 그러면 mode 2(실전)와 판단 근거가 달라진다 —
-            #  체결강도 미제공(매도잔량비로 대체)·지수는 tvDatafeed·일봉은 pykrx/FDR·웹소켓 없음.
-            #  검증 조건이 운용 조건과 다르면 검증 결과가 이전되지 않는다. KIS로 붙이면
-            #  mode 2와 완전히 같은 데이터 경로를 탄다.
+        self.is_paper = mode == '1'
+        self.is_toss = mode == '3'
+        self.toss_account_seq = None
+
+        if self.is_paper:
+            source = os.environ.get("PAPER_MARKET_DATA", "").strip().lower() or "kis"
+            if source not in {"kis", "toss"}:
+                _config().console.print("[bold red]PAPER_MARKET_DATA는 kis 또는 toss여야 합니다.[/bold red]")
+                sys.exit(1)
+
+            # 시세만 증권사에서 받고 잔고·예수금·주문은 paper_broker가 맡는다.
+            self.is_toss = source == "toss"
+            self.url_base = _config().TOSS_URL if self.is_toss else _config().REAL_URL
+            self.toss_acc_num = ""
+            self.cano = self.auto_cano = "PAPER"
+            self.acnt_prdt_cd = self.auto_acnt_prdt_cd = ""
+            self.hts_id = ""
+
+            if self.is_toss:
+                self.app_key = self.app_secret = ""
+                self.real_app_key = self.real_app_secret = ""
+                self.auto_app_key = self.auto_app_secret = ""
+                self.virt_cano = self.virt_acnt_prdt_cd = ""
+                self._activate_paper_mode()
+                if not self.toss_app_key or not self.toss_app_secret:
+                    _config().console.print(
+                        "[bold red]⚠️ 경고: 가상투자(토스 시세)용 API Key(TOSS_APP_KEY/TOSS_APP_SECRET)가 "
+                        "환경변수에 설정되지 않았습니다. 시세 조회가 실패합니다.[/bold red]")
+                key_status = "OK" if self.toss_app_key and self.toss_app_secret else "MISSING"
+                _config().console.print("\n[dim cyan][가상투자 · 시세 소스 토스증권] 설정 로드 확인[/dim cyan]")
+                _config().console.print(f"[dim]   - TOSS_APP_KEY 상태: {key_status}[/dim]")
+                _config().console.print("[dim]   - 계좌: 가상(PAPER) — 실계좌 조회·주문 없음[/dim]")
+                return
+
+            # KIS 경로는 VIRT 키로 인증한다.
             #
             #  [왜 별도 앱키인가] KIS의 TPS(20)·웹소켓 동시 연결(1)·토큰 발급(1분 1회) 제약이
             #  전부 앱키 단위다. 실전 인스턴스와 키를 공유하면 두 프로세스가 서로를 모른 채
             #  각자 18TPS로 밀어(합계 36) 양쪽 다 EGW00201에 갇히고, 웹소켓은 서로 끊는다.
             #  즉 가상투자가 실계좌의 주문 경로를 갉아먹는다. VIRT_APP_KEY로 분리한다.
-            self.is_toss = False
-            self.is_paper = True
-            self.url_base = _config().REAL_URL
-
             # 시세 조회용 키 = VIRT_. 토큰 종류는 'REAL'을 쓰므로 real_* 슬롯에도 넣는다
             #  (get_current_token → get_real_access_token → real_app_key 경로).
             self.app_key = self.virt_app_key
@@ -224,15 +247,6 @@ class SessionManager:
             self.real_app_secret = self.virt_app_secret
             self.auto_app_key = self.virt_app_key
             self.auto_app_secret = self.virt_app_secret
-
-            # [중요] 계좌번호는 실계좌를 쓰지 않는다. VIRT 앱키에도 실제 계좌가 매여 있으므로
-            #  실 계좌번호를 넣으면 '가상투자'인데 실 잔고를 읽게 된다. 'PAPER'로 두면 혹시
-            #  가로채기를 빠져나간 계좌성 호출이 있어도 조용히 성공하지 않고 실패한다(fail-safe).
-            self.cano = "PAPER"
-            self.acnt_prdt_cd = ""
-            self.auto_cano = self.cano
-            self.auto_acnt_prdt_cd = self.acnt_prdt_cd
-            self.hts_id = ""          # 체결통보 WS 구독 안 함(가상 체결이라 통보 대상이 없다)
 
             self._activate_paper_mode()
 
@@ -256,8 +270,6 @@ class SessionManager:
             return
         elif mode == '3':
             # [추가] 토스증권 모드 (실전). 토스 API가 제공하는 기능만 사용한다.
-            self.is_toss = True
-            self.is_paper = False
             self.url_base = _config().TOSS_URL
 
             # 화면 표시용 계좌번호 (accountSeq는 preflight에서 토큰 발급 후 /accounts로 해석)
@@ -356,7 +368,8 @@ class SessionManager:
         cash = paper_broker.get_cash()
         started = paper_broker._get_state('started_at', '-')
         _config().console.print("\n[bold cyan]가상투자(Paper Trading) 환경을 로드했습니다.[/bold cyan]")
-        _config().console.print("[dim]   - 시세·지표: 토스증권 실전과 동일[/dim]")
+        source = "토스증권(REST)" if self.is_toss else "한국투자증권(실전 시세)"
+        _config().console.print(f"[dim]   - 시세 소스: {source}[/dim]")
         _config().console.print("[dim]   - 주문: 가상 체결 (실주문 원천 차단)[/dim]")
         _config().console.print(f"[dim]   - 가상 시드: {seed:,.0f}원 / 현재 현금: {cash:,.0f}원 (개설 {started})[/dim]")
         _config().console.print(f"[dim]   - 데이터: {_config().PAPER_DB_FILE_PATH} (실계좌 DB와 분리)[/dim]")

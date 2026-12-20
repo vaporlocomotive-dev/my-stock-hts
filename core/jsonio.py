@@ -135,7 +135,16 @@ def save_json(path, data, indent=4, ensure_ascii=False, mode=None):
             json.dump(data, f, ensure_ascii=ensure_ascii, indent=indent)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as e:
+                if getattr(e, "winerror", None) in (5, 32) and attempt < 4:
+                    import time
+                    time.sleep(0.05)
+                    continue
+                raise
         return True
     except Exception as e:
         logger.error(f"JSON 저장 실패 ({path}): {e}")

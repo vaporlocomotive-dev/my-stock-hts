@@ -901,9 +901,33 @@ def _toss_daily_chart_with_tv_fallback(code, is_overseas):
     except Exception as e:
         logger.debug(f"[API] 토스 해외 일봉 TV 폴백 실패({code}): {e}")
         tv_df = None
-    # 토스가 일부라도 줬으면 더 긴 쪽을 채택(TV도 실패하면 기존 토스 결과 유지).
+    # 토스가 일부라도 줬으면 더 긴 쪽을 채택(TV도 실패하면 yfinance 일봉 폴백).
     if tv_df is not None and not tv_df.empty and len(tv_df) > have:
         return tv_df
+    try:
+        yf_raw = _api().fetch_yfinance_data(code, period="2y")
+        if yf_raw is not None and not yf_raw.empty:
+            yf_df = yf_raw.copy()
+            yf_df.columns = [str(c[0]).lower() if isinstance(c, tuple) else str(c).lower() for c in yf_df.columns]
+            yf_df = yf_df.reset_index()
+            yf_df.columns = [str(c).lower() for c in yf_df.columns]
+            yf_df = yf_df.loc[:, ~yf_df.columns.duplicated()].copy()
+            if 'date' not in yf_df.columns and 'datetime' in yf_df.columns:
+                yf_df = yf_df.rename(columns={'datetime': 'date'})
+            if 'date' in yf_df.columns:
+                for col in ('open', 'high', 'low', 'close', 'volume'):
+                    if col not in yf_df.columns:
+                        yf_df[col] = 0.0
+                yf_df = yf_df[['date', 'open', 'high', 'low', 'close', 'volume']].copy()
+                yf_df['date'] = yf_df['date'].apply(
+                    lambda x: x.strftime('%Y%m%d') if hasattr(x, 'strftime') else str(x).replace('-', '')[:8]
+                )
+                yf_df = yf_df.sort_values('date', ascending=True).reset_index(drop=True)
+                yf_df.attrs['source'] = 'YFINANCE'
+                if len(yf_df) > have:
+                    return yf_df
+    except Exception as e:
+        logger.debug(f"[API] 토스 해외 일봉 yfinance 폴백 실패({code}): {e}")
     return df
 
 
@@ -1358,7 +1382,9 @@ def _toss_chart_data(code, period_type='daily', is_overseas=False, target_bars=N
             df = seeded_df
         # 다음 조회가 최신 1페이지만으로 끝나도록, 정제 전 원본을 시드로 남긴다.
         #  (정제 후를 저장하면 다음 번 겹침 대조가 원본 종가와 어긋나 매번 폐기된다)
-        _api()._toss_seed_set(code, df)
+        #  중간 페이지 조회 실패(cand_err)로 잘린 결과는 시드를 덮어쓰지 않고 partial 로 표시한다.
+        if cand_err is None:
+            _api()._toss_seed_set(code, df)
         if not is_overseas:
             # NXT 프리마켓 상·하한가 체결이 섞인 봉을 먼저 정제한다(tail 이전 = 첫 봉도 전일 종가 확보).
             # 해외는 가격제한폭이 없어 '제한폭에 붙은 값' 판정이 성립하지 않으므로 제외.
@@ -1367,10 +1393,23 @@ def _toss_chart_data(code, period_type='daily', is_overseas=False, target_bars=N
         df.attrs['source'] = 'TOSS'
         # 커서를 끝까지 밀어 확인한 경우에만 True — 호출부가 '이게 전체 이력'으로 신뢰한다
         df.attrs['exhausted'] = exhausted
+        if cand_err is not None:
+            df.attrs['partial'] = True
         # 국내 일봉 종가는 NXT 연장(~20:00) 체결까지 포함한 값 그대로 둔다.
         # (과거엔 직전 봉 종가를 KRX 기준가로 역산 보정했으나 역산 로직을 폐기 —
         #  mode 3 등락률은 전일 NXT 종가 기준으로 계산하며, 기동 시 안내한다.)
         return df
+
+    df = df.dropna(subset=['date']).reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame()
+    if is_overseas:
+        # 해외 분봉: KRX 09:00~15:30 필터를 걸면 미국 정규장 봉이 통째로 잘린다.
+        #  가장 최근 거래 세션(ET 기준 날짜) 봉만 남긴다.
+        et_dates = (df['date'].dt.tz_localize('Asia/Seoul')
+                    .dt.tz_convert('America/New_York').dt.normalize())
+        last_et_day = et_dates.max()
+        return df[et_dates == last_et_day].reset_index(drop=True)
 
     # 분봉: KIS 당일분봉과 동일하게 "당일(가장 최근 거래일)의 KRX 정규장"만 표시.
     # 토스의 시간외/NXT 연장(08:00~/~20:00) 캔들과 날짜 교차를 모두 제거한다.
@@ -1982,17 +2021,18 @@ def _toss_revise_cancel(market, action, org_no, code, qty, price, ord_dvsn):
         else:  # modify (정정)
             is_market = (market == 'domestic' and str(ord_dvsn) == '01')
             order_type = 'MARKET' if is_market else 'LIMIT'
-            # 토스 정정은 수량이 필수(누락 시 '주문 수량이 유효하지 않습니다' 오류).
-            # KIS의 0=전량정정 sentinel이 들어오면 미체결 잔량을 조회해 실제 수량으로 명시한다.
-            mod_qty = qty if (qty and int(qty) > 0) else None
-            if mod_qty is None:
-                try:
-                    od = toss_api.get_order(org_no) or {}
-                    rem = _toss_int(od.get('quantity')) - _toss_int((od.get('execution') or {}).get('filledQuantity'))
-                    if rem > 0:
-                        mod_qty = rem
-                except toss_api.TossApiError as e:
-                    logger.debug(f"[Toss] 정정 잔량 조회 실패({org_no}): {e}")
+            # 토스 정정: KR은 수량이 필수(0=전량정정 sentinel이면 잔량 조회), US는 price만 허용된다.
+            mod_qty = None
+            if market != 'overseas':
+                mod_qty = qty if (qty and int(qty) > 0) else None
+                if mod_qty is None:
+                    try:
+                        od = toss_api.get_order(org_no) or {}
+                        rem = _toss_int(od.get('quantity')) - _toss_int((od.get('execution') or {}).get('filledQuantity'))
+                        if rem > 0:
+                            mod_qty = rem
+                    except toss_api.TossApiError as e:
+                        logger.debug(f"[Toss] 정정 잔량 조회 실패({org_no}): {e}")
             r = toss_api.modify_order(
                 org_no, order_type=order_type,
                 quantity=mod_qty, price=(None if is_market else price),

@@ -762,6 +762,10 @@ def _process_index_worker(name, ticker, df_daily, df_intraday):
             except Exception as e:
                 logger.debug(f"{name} 현물(TV) 조회 실패: {e}")
             if name == "미국채 2년물 금리" and not is_spot_source:
+                import importlib.util
+                import sys as _sys
+                if "tvDatafeed" not in _sys.modules and importlib.util.find_spec("tvDatafeed") is None:
+                    return {'status': 'skipped', 'name': name, 'src': 'TradingView'}
                 return {'status': 'failed', 'name': name, 'src': 'TradingView'}
 
         if name == KRX_GOLD_INDEX:

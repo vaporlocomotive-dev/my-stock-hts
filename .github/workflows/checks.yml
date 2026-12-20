@@ -63,8 +63,9 @@ jobs:
         env:
           MATRIX_PINS: ${{ matrix.pins }}
         run: |
-          # rongardF/tvdatafeed.git returns 404 upstream; skip it in CI to prevent failure and repo-jacking.
-          grep -vF 'git+https://github.com/rongardF/tvdatafeed.git' requirements.txt > "$RUNNER_TEMP/requirements.ci.txt"
+          # Both TradingView packages return 404 upstream (tvdatafeed GitHub, tradingview-screener PyPI);
+          # skip them in CI to prevent build failures and repo-jacking / name-squatting.
+          grep -vF -e 'git+https://github.com/rongardF/tvdatafeed.git' -e 'tradingview-screener>=2.5' requirements.txt > "$RUNNER_TEMP/requirements.ci.txt"
           grep -vF -e '-r requirements.txt' requirements-dev.txt > "$RUNNER_TEMP/requirements-dev.ci.txt"
           extra_pins=()
           if [ -n "$MATRIX_PINS" ]; then
@@ -98,10 +99,11 @@ jobs:
             requirements-dev.txt
       - name: 의존성 설치
         #  전체 회귀는 운영 파이와 같은 조합으로 돈다(core 매트릭스의 3.13 항목과 같은 판 고정)
-        #  rongardF/tvdatafeed.git returns 404 upstream; skip it in CI to prevent failure and repo-jacking.
+        #  Both TradingView packages return 404 upstream (tvdatafeed GitHub, tradingview-screener PyPI);
+        #  skip them in CI to prevent build failures and repo-jacking / name-squatting.
         shell: bash
         run: |
-          grep -vF 'git+https://github.com/rongardF/tvdatafeed.git' requirements.txt > "$RUNNER_TEMP/requirements.ci.txt"
+          grep -vF -e 'git+https://github.com/rongardF/tvdatafeed.git' -e 'tradingview-screener>=2.5' requirements.txt > "$RUNNER_TEMP/requirements.ci.txt"
           grep -vF -e '-r requirements.txt' requirements-dev.txt > "$RUNNER_TEMP/requirements-dev.ci.txt"
           python -m pip install -r "$RUNNER_TEMP/requirements.ci.txt" -r "$RUNNER_TEMP/requirements-dev.ci.txt" pandas==2.3.3 numpy==2.2.4
       - name: 설치된 판

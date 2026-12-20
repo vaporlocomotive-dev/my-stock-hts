@@ -325,7 +325,12 @@ def sync_today_trades():
                                             if _bp > 0:
                                                 try:
                                                     _amt, _rate, _cost = trading_cost.realized_profit(
-                                                        _bp, avg_price, tot_qty, is_overseas_trade)
+                                                        _bp, avg_price, tot_qty, is_overseas_trade,
+                                                        is_etf=_concl._is_domestic_etf(
+                                                            item.get('pdno'),
+                                                            item.get('prdt_name') or item.get('ovrs_item_name') or item.get('item_nm'),
+                                                            is_overseas_trade,
+                                                        ))
                                                     profit_amt, profit_rate, _cost_amt = int(_amt), _rate, _cost
                                                 except Exception as _pe:
                                                     logger.debug(f"[Account] {odno} 외부 매도 손익 계산 실패: {_pe}")
@@ -352,8 +357,10 @@ def sync_today_trades():
                             except Exception as _ie:
                                 #  이 건만 건너뛰되 계좌를 실패로 표시한다 — 아래 경고가
                                 #  "이 계좌의 오늘 체결이 빠져 있을 수 있다"고 밝힌다.
-                                if f"{cano}-{acnt}" not in failed_accounts:
-                                    failed_accounts.append(f"{cano}-{acnt}")
+                                from core.session import _mask_account
+                                _masked_acc = f"{_mask_account(cano)}-{acnt}"
+                                if _masked_acc not in failed_accounts:
+                                    failed_accounts.append(_masked_acc)
                                 logger.warning(
                                     f"[Account] 체결 {item.get('odno')} "
                                     f"({item.get('prdt_name') or item.get('ovrs_item_name')}) "

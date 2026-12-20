@@ -957,8 +957,8 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                     slippage_mult = random.uniform(0.5, 1.5)
 
                 raw_sell_price = price * (1 - (config.SLIPPAGE_RATE * slippage_mult))
-                sell_price = utils.adjust_to_tick(raw_sell_price, is_overseas)
-                if sell_price <= 0: sell_price = utils.adjust_to_tick(price, is_overseas)
+                sell_price = utils.adjust_to_tick(raw_sell_price, is_overseas, is_etf=_bt_is_etf)
+                if sell_price <= 0: sell_price = utils.adjust_to_tick(price, is_overseas, is_etf=_bt_is_etf)
 
                 # [수정] 포지션 기반으로 수량 및 수익 계산
                 sell_qty = max(1, int(position['qty'] * sell_ratio)) if sell_ratio < 1.0 else position['qty']
@@ -1017,7 +1017,7 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                 if add_qty >= 1:
                     slippage_mult = random.uniform(0.5, 1.5) if execution_noise else 1.0
                     raw_add_price = price * (1 + (config.SLIPPAGE_RATE * slippage_mult))
-                    add_price = utils.adjust_to_tick(raw_add_price, is_overseas)
+                    add_price = utils.adjust_to_tick(raw_add_price, is_overseas, is_etf=_bt_is_etf)
                     if add_price > 0:
                         # 예수금 한도 내 증액 — 신규 매수와 같이 매수 수수료까지 감당할 수량으로 잡는다
                         buy_fee_rate = config.OVERSEAS_BUY_FEE_RATE if is_overseas else config.BUY_FEE_RATE
@@ -1080,8 +1080,9 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                 slippage_mult = random.uniform(0.5, 1.5)
 
             raw_buy_price = price * (1 + (config.SLIPPAGE_RATE * slippage_mult))
-            buy_price = utils.adjust_to_tick(raw_buy_price, is_overseas)
+            buy_price = utils.adjust_to_tick(raw_buy_price, is_overseas, is_etf=_bt_is_etf)
             if buy_price <= 0:
+                prev_row = row
                 continue
 
             # [Fix: Point 4] ATR 기반 동적 손절률 계산
@@ -1233,7 +1234,7 @@ def run_monte_carlo_simulation(full_df, start_idx, initial_capital, buy_score, b
                                stop_loss, take_profit, take_profit_rsi, sell_score, ts_activation, ts_callback, time_stop_days,
                                use_atr_stop, atr_mult, half_tp_use,
                                weights=None, name="Unknown", code="Unknown", days=0, pyramiding_max=None,
-                               runs=MONTE_CARLO_RUNS, seed=MONTE_CARLO_SEED):
+                               runs=MONTE_CARLO_RUNS, seed=MONTE_CARLO_SEED, is_etf=False):
     """Monte Carlo 시뮬레이션 실행 (기본 1,000회 반복)
 
     각 시행마다 (워밍업 포함) 전체 가격 시계열에 노이즈를 주입한 뒤 보조지표를 재계산하므로,
@@ -1312,7 +1313,7 @@ def run_monte_carlo_simulation(full_df, start_idx, initial_capital, buy_score, b
                                     time_stop_days_limit=time_stop_days,
                                     use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
                                     execution_noise=True,
-                                    weights=weights, pyramiding_max_count_limit=pyramiding_max)
+                                    weights=weights, pyramiding_max_count_limit=pyramiding_max, is_etf=is_etf)
             
             # 결과 수집
             returns.append(res['total_return'])
@@ -1601,7 +1602,7 @@ def annualized_return(ret_pct, bars):
 
 
 def run_walk_forward(full_df, start_idx, initial_capital, is_overseas, base_params,
-                     name="", code="", days=1095, n_splits=4, optimize_dims=None):
+                     name="", code="", days=1095, n_splits=4, optimize_dims=None, is_etf=False):
     """Walk-Forward 검증 (과최적화 진단)
 
     전체 분석 구간을 n_splits개의 연속된 OOS(Out-of-Sample) 폴드로 나눈다.
@@ -1701,7 +1702,7 @@ def run_walk_forward(full_df, start_idx, initial_capital, is_overseas, base_para
             time_stop_days_limit=p['time_stop_days'],
             use_atr_stop_limit=p['use_atr_stop'], atr_stop_multiplier_limit=p['atr_mult'],
             half_tp_use_limit=p['half_tp_use'], weights=cand["weights"],
-            pyramiding_max_count_limit=p.get('pyramiding_max')
+            pyramiding_max_count_limit=p.get('pyramiding_max'), is_etf=is_etf
         )
 
     def _sharpe(res):
@@ -2482,6 +2483,7 @@ def run_backtest():
             # [동적 손절 캡] 날짜별 지수 변동성 배율 준비. 실패해도 배율 1.0(고정 캡)으로
             #  동작하므로 시뮬레이션은 그대로 진행된다.
             prepare_vol_regime(days, is_overseas)
+            is_etf = (not is_overseas) and bool(api.is_domestic_etf_etn(code, name))
 
             if mode_choice == "1":
                 progress.update(task_id, description=f"[cyan]{name} ({code}) 단일 백테스팅 시뮬레이션 진행 중...[/cyan]")
@@ -2492,7 +2494,7 @@ def run_backtest():
                                         ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                         time_stop_days_limit=time_stop_days,
                                         use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                        weights=weights, pyramiding_max_count_limit=pyramiding_max) # [수정] 가중치·피라미딩 차수 전달
+                                        weights=weights, pyramiding_max_count_limit=pyramiding_max, is_etf=is_etf) # [수정] 가중치·피라미딩 차수 전달
 
         # [수정] 경고 로직: 실제 기간(일수)과 요청 기간 비교
         if not sim_df.empty:
@@ -2515,7 +2517,8 @@ def run_backtest():
             run_monte_carlo_simulation(df, start_idx, initial_capital, buy_score, buy_rsi, is_overseas,
                                        stop_loss, take_profit, take_profit_rsi, sell_score, ts_activation, ts_callback,
                                        time_stop_days, use_atr_stop, atr_mult, half_tp_use,
-                                       weights=weights, name=name, code=code, days=days, pyramiding_max=pyramiding_max)
+                                       weights=weights, name=name, code=code, days=days, pyramiding_max=pyramiding_max,
+                                       is_etf=is_etf)
             last_choice = sub_choice
             utils.pause()
             continue
@@ -2529,7 +2532,7 @@ def run_backtest():
                 "pyramiding_max": pyramiding_max,
             }
             run_walk_forward(df, start_idx, initial_capital, is_overseas, base_params,
-                             name=name, code=code, days=days)
+                             name=name, code=code, days=days, is_etf=is_etf)
             last_choice = sub_choice
             utils.pause()
             continue
@@ -2987,7 +2990,7 @@ def run_backtest():
                                         ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                         time_stop_days_limit=time_stop_days,
                                         use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                        weights=weights)
+                                        weights=weights, is_etf=is_etf)
                 
                 # 결과 계산
                 total_trades = len(res['trades'])
@@ -3057,7 +3060,7 @@ def run_backtest():
                                         ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                         time_stop_days_limit=time_stop_days,
                                         use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                        weights=weights)
+                                        weights=weights, is_etf=is_etf)
                 
                 total_trades = len(res['trades'])
                 sell_trades_inner = res['win_trades'] + res['loss_trades']
@@ -3123,7 +3126,7 @@ def run_backtest():
                                             ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                             time_stop_days_limit=time_stop_days,
                                             use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                            weights=weights)
+                                            weights=weights, is_etf=is_etf)
                     
                     total_trades = len(res['trades'])
                     sell_trades_inner = res['win_trades'] + res['loss_trades']
@@ -3191,7 +3194,7 @@ def run_backtest():
                                         ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                         time_stop_days_limit=time_stop_days,
                                         use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                        weights=weights, pyramiding_max_count_limit=pyr_count)
+                                        weights=weights, pyramiding_max_count_limit=pyr_count, is_etf=is_etf)
 
                 total_trades = len(res['trades'])
                 sell_trades_inner = res['win_trades'] + res['loss_trades']
@@ -3282,7 +3285,7 @@ def run_backtest():
                                         ts_activation_rate=ts_activation, ts_callback_rate=ts_callback,
                                         time_stop_days_limit=time_stop_days,
                                         use_atr_stop_limit=use_atr_stop, atr_stop_multiplier_limit=atr_mult, half_tp_use_limit=half_tp_use,
-                                        weights=weights_opt)
+                                        weights=weights_opt, is_etf=is_etf)
                 
                 total_trades_opt = len(res_opt['trades'])
                 sell_trades_opt = res_opt['win_trades'] + res_opt['loss_trades']

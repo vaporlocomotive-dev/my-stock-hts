@@ -214,7 +214,14 @@ def get_cci_full_series(df, window=None):
     tp = (df['high'] + df['low'] + df['close']) / 3
     sma_tp = tp.rolling(window=window).mean()
     mad = _rolling_mad(tp, window)
-    return (tp - sma_tp) / (0.015 * mad)
+    out = (tp - sma_tp) / (0.015 * mad)
+    # [파리티 · 2026-12-20] mad==0(창 안 전형가가 전부 같은 = 변동 0)이면 0/0 이라 종전엔 **NaN** 이었다.
+    #  실매매 지표 경로(calculate_indicators)는 같은 모양을 `mask = mad != 0` 으로 **0.0** 이다 —
+    #  '모름=0' 규약. 이 함수를 직접 부르는 백테스트(사전계산 CCI 열)·차트·판단 경로(prev_cci)는
+    #  NaN 을 보고 점수 입력 '결측' 상태·'nan' 표기·과매도/반등 라벨이 실매매와 갈렸다.
+    #  워밍업(창 미달, mad/ sma 미형성)의 NaN 은 그대로 둔다 — '모름'은 '0' 이 아니다.
+    out = out.mask(mad == 0, 0.0)
+    return out
 
 def get_rsi_full_series(df, period=None):
     if period is None: period = config.INDICATOR_PARAMS["RSI_PERIOD"]

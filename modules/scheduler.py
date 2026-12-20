@@ -446,22 +446,25 @@ class SystemScheduler:
             #   결론짓는다 — 진짜 원인(SD 카드 가득참·IO 오류)은 어디에도 안 보인다.
             #   프로세스는 아직 살아 있으니 여기서는 텔레그램이 나간다. 그때 말해 준다.
             #   한 번의 실패로 울리지는 않는다(순간 IO 지연) — 연속으로 이어질 때만.
+            problems = []
+            keys = []
             if beat_ok is False:
                 streak = heartbeat.beat_failure_streak(mode=ctx["mode"])
                 if streak >= self.BEAT_FAIL_ALERT_STREAK:
-                    is_problem = True
-                    msg = (f"생존 신호 파일을 {streak}회 연속 쓰지 못했습니다. 프로세스는 "
-                           f"살아 있지만 밖의 감시자는 곧 '중단'으로 알립니다 — 그 알림은 "
-                           f"거짓입니다. 디스크 여유 공간과 logs/ 쓰기 권한을 확인하세요.")
+                    problems.append(
+                        f"생존 신호 파일을 {streak}회 연속 쓰지 못했습니다. 프로세스는 "
+                        f"살아 있지만 밖의 감시자는 곧 '중단'으로 알립니다 — 그 알림은 "
+                        f"거짓입니다. 디스크 여유 공간과 logs/ 쓰기 권한을 확인하세요.")
+                    keys.append("beat_fail")
             
             if self.trader.is_running and self.trader.thread and not self.trader.thread.is_alive():
-                is_problem = True
-                msg = "자동매매 스레드가 예기치 않게 종료되었습니다. (크래시 의심)"
+                problems.append("자동매매 스레드가 예기치 않게 종료되었습니다. (크래시 의심)")
+                keys.append("trader_dead")
                 
             max_err = getattr(config, 'SYSTEM_MAX_CONSECUTIVE_ERRORS', 5)
             if self.trader.consecutive_errors >= max_err:
-                is_problem = True
-                msg = f"시스템 연속 에러가 한계치({max_err}회)에 도달했습니다."
+                problems.append(f"시스템 연속 에러가 한계치({max_err}회)에 도달했습니다.")
+                keys.append("max_err")
 
             # [추가 2026-09-04] **멈춘 채 살아 있는 루프**. 위 두 검사에 걸리지 않는다 —
             #  스레드는 is_alive() 참이고, 예외가 안 나므로 연속 에러도 0이며, 하트비트를
@@ -475,10 +478,11 @@ class SystemScheduler:
                 logger.debug(f"[하트비트] 루프 정체 점검 실패: {e}")
                 stall = None
             if stall is not None and stall > limit:
-                is_problem = True
-                msg = (f"자동매매 루프가 {int(stall)}초째 한 주기를 끝내지 못했습니다"
-                       f"(정상 간격의 5배인 {int(limit)}초 초과). 스레드는 살아 있으나 "
-                       f"손절·트레일링 감시가 멈춰 있을 수 있습니다.")
+                problems.append(
+                    f"자동매매 루프가 {int(stall)}초째 한 주기를 끝내지 못했습니다"
+                    f"(정상 간격의 5배인 {int(limit)}초 초과). 스레드는 살아 있으나 "
+                    f"손절·트레일링 감시가 멈춰 있을 수 있습니다.")
+                keys.append("loop_stall")
                 
             # [추가 2026-09-06] **매매 스레드 말고 나머지 감시 스레드들.** 종전에는 이
             #  점검이 self.trader.thread 하나만 봤다. 프로세스가 살아 있으면 밖의 cron
@@ -487,15 +491,19 @@ class SystemScheduler:
             #  살아 있는 상태가 어느 층에도 보이지 않았다.
             dead = self._dead_monitor_threads()
             if dead:
-                is_problem = True
-                msg = ("감시 스레드가 예기치 않게 종료되었습니다: "
-                       + ", ".join(f"{n}({w})" for n, w in dead))
+                problems.append("감시 스레드가 예기치 않게 종료되었습니다: "
+                                + ", ".join(f"{n}({w})" for n, w in dead))
+                keys.append("dead_mon:" + ",".join(sorted(n for n, _ in dead)))
+
+            is_problem = bool(problems)
+            msg = "\n".join(problems)
+            dedup_key = "|".join(keys)
 
             if not hasattr(self, '_last_problem_msg'):
                 self._last_problem_msg = ""
                 
             if is_problem:
-                if self._last_problem_msg != msg:
+                if self._last_problem_msg != dedup_key:
                     #  [전달 확인 뒤 스로틀 · 2026-09-07] 종전에는 보내기 **전에** 찍었다.
                     #   send_telegram_message 는 기본이 비동기라 실패해도 예외를 던지지
                     #   않으므로, 네트워크가 끊겨 있으면 '보냈다'로 굳는다. 그러면 그 문제가
@@ -505,7 +513,7 @@ class SystemScheduler:
                     #   영영 모른다([[infra-layer-audit-2026-09]] 의 '알림은 전달 확인 뒤 표시').
                     if alert_delivered(f"🚨 [시스템 하트비트 이상 감지]\n{msg}\n"
                                        f"서버 접속 후 시스템 상태를 확인해주세요.", urgent=True):
-                        self._last_problem_msg = msg
+                        self._last_problem_msg = dedup_key
             else:
                 self._last_problem_msg = ""
                 

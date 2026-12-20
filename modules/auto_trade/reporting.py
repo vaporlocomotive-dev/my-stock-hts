@@ -535,7 +535,9 @@ class TraderReportingMixin:
         try:
             from brokers import realtime
             feed = realtime.get_feed()
-            if getattr(config.session, "is_toss", False):
+            if getattr(config.session, "is_toss", False) and getattr(config.session, "is_paper", False):
+                feed_text = "토스: 시세 REST 폴링 (가상투자)"
+            elif getattr(config.session, "is_toss", False):
                 #  [2026-09-09] 토스 WS는 **주문 이벤트 전용**이다. 시세는 구독하지 않으므로
                 #   현재가·호가는 여전히 REST 폴링이다. 둘을 한 줄에 같이 적지 않으면
                 #   "WebSocket 연결됨"이 시세까지 실시간이라는 뜻으로 읽힌다.

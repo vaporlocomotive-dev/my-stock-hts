@@ -85,6 +85,15 @@ def current_aux_epoch():
 
 
 
+def _is_domestic_etf(code, name="", is_overseas=False):
+    if is_overseas:
+        return False
+    try:
+        return bool(api.is_domestic_etf_etn(code, name))
+    except Exception:
+        return False
+
+
 def _recalc_realized(origin_trade, fill_price, fill_qty, is_overseas, fallback_amt, fallback_rate):
     """주문 시점 추정 손익을 '실제 체결가' 기준으로 다시 계산한다. (profit_amt, profit_rate, cost_amt)
 
@@ -112,7 +121,9 @@ def _recalc_realized(origin_trade, fill_price, fill_qty, is_overseas, fallback_a
         if buy_price <= 0 or fill_price <= 0 or fill_qty <= 0:
             return fallback_amt, fallback_rate, None
 
-        amt, rate, cost = trading_cost.realized_profit(buy_price, fill_price, fill_qty, is_overseas)
+        _is_etf = _is_domestic_etf(origin_trade.get('code'), origin_trade.get('name', ''), is_overseas)
+        amt, rate, cost = trading_cost.realized_profit(
+            buy_price, fill_price, fill_qty, is_overseas, is_etf=_is_etf)
         return int(amt), rate, cost
     except Exception as e:
         logger.debug(f"[비용] 실현손익 재계산 실패 — 주문 시점 값 유지: {e}")
@@ -245,13 +256,17 @@ class ConclusionMonitor:
                     continue  # 조회 실패 → 재시도
                 if qty == 0:
                     remove_restricted_stock(code, cano=cano, acnt=acnt)
+                    from core.session import _mask_account
+                    _masked = cano if cano == "PAPER" else _mask_account(cano)
                     logger.info(f"[Restriction] {code} 전량 매도 확인. "
-                                f"계좌({cano}-{acnt}) 제한 종목에서 해제되었습니다.")
+                                f"계좌({_masked}-{acnt}) 제한 종목에서 해제되었습니다.")
                 return  # 잔고 확정(0 또는 보유분 잔존) → 종료
             except Exception as e:
                 logger.error(f"수동매매 제한 해제 검사 중 오류: {e}")
+        from core.session import _mask_account
+        _masked = cano if cano == "PAPER" else _mask_account(cano)
         logger.warning(f"[Restriction] {code} 잔고 확인 실패로 제한 해제를 보류합니다. "
-                       f"(계좌 {cano}-{acnt})")
+                       f"(계좌 {_masked}-{acnt})")
 
     def start(self):
         #  [Fix 2026-09-06] 종전에는 is_running 만 봤다. 스레드가 죽어도 그 값은 True 로
@@ -419,10 +434,9 @@ class ConclusionMonitor:
                     has_pending_orders = False
                     try:
                         trader_cls = getattr(_pkg(), 'AutoTrader', None)
-                        if trader_cls:
-                            trader = trader_cls()
-                            if trader.order_manager.pending_orders:
-                                has_pending_orders = True
+                        trader = getattr(trader_cls, '_instance', None) if trader_cls else None
+                        if trader and trader.order_manager.pending_orders:
+                            has_pending_orders = True
                     except Exception: pass
 
                     # [수정] 장 운영 시간 외이더라도 미체결 주문이 있으면 모니터링 지속
@@ -890,7 +904,8 @@ class ConclusionMonitor:
                                         if _bp > 0:
                                             try:
                                                 _amt, _rate, _cost = trading_cost.realized_profit(
-                                                    _bp, fill_price, tot_ccld_qty, is_overseas_trade)
+                                                    _bp, fill_price, tot_ccld_qty, is_overseas_trade,
+                                                    is_etf=_is_domestic_etf(code, name, is_overseas_trade))
                                                 profit_amt, profit_rate, _cost_amt = int(_amt), _rate, _cost
                                             except Exception as _pe:
                                                 logger.debug(f"[체결] {code} 외부 매도 손익 계산 실패: {_pe}")
@@ -902,23 +917,27 @@ class ConclusionMonitor:
                                     if "매도" in type_name:
                                         try:
                                             found_record = None
-                                            # 1. AutoTrader 메모리 검색 (클래스가 정의된 경우)
+                                            # 1. AutoTrader 메모리 검색 (인스턴스가 존재하는 경우에만 — 새 싱글톤 생성 금지)
                                             trader_cls = getattr(_pkg(), 'AutoTrader', None)
-                                            if trader_cls:
-                                                trader = trader_cls()
+                                            trader = getattr(trader_cls, '_instance', None) if trader_cls else None
+                                            if trader is not None:
                                                 for record in reversed(trader.trade_records):
                                                     if str(record.get('odno')) == str(odno):
                                                         found_record = record
                                                         break
                                             # 2. DB 검색 (메모리에 없을 경우)
                                             if not found_record:
-                                                trades = db_manager.db.get_trades(limit=30)
+                                                _scope_d = _odno_scope_date(item, trade_time_str)
+                                                trades = db_manager.db.get_trades(
+                                                    start_date=_scope_d, end_date=_scope_d, limit=30) if _scope_d else db_manager.db.get_trades(limit=30)
                                                 for t in trades:
                                                     if str(t.get('odno')) == str(odno):
                                                         found_record = t
                                                         break
                                             if found_record:
-                                                if found_record.get('profit_amt') is not None:
+                                                if _cost_amt is not None and (origin_trade or _bp > 0) and fill_price > 0:
+                                                    profit_msg = f"\n손익: {int(profit_amt):+,}원 ({float(profit_rate):+.2f}%)"
+                                                elif found_record.get('profit_amt') is not None:
                                                     profit_msg = f"\n손익: {int(found_record['profit_amt']):+,}원 ({float(found_record.get('profit_rate', 0)):+.2f}%)"
                                                 if found_record.get('reason'):
                                                     reason_msg = f"\n사유: {found_record['reason']}"
@@ -1017,93 +1036,26 @@ class ConclusionMonitor:
                                             if rule.get('ts_activation'):
                                                 rule_info += f" / TS +{rule['ts_activation']}%(-{rule['ts_callback']}%)"
                                     
-                                        exec_amt = avg_price * new_qty
+                                        exec_amt = fill_price * new_qty
                                         if is_overseas_trade:
-                                            price_str = f"${avg_price:,.2f}"
+                                            price_str = f"${fill_price:,.2f}"
                                             amt_str = f"${exec_amt:,.2f}"
                                         else:
-                                            price_str = f"{avg_price:,.0f}원"
+                                            price_str = f"{fill_price:,.0f}원"
                                             amt_str = f"{int(exec_amt):,}원"
 
-                                        msg = f"✅ {title_tag} {name}({code})\n수량: {new_qty}주\n단가: {price_str}\n금액: {amt_str}\n주문번호: {utils.format_order_no(odno)}{profit_msg}{reason_msg}{cur_info}{strategy_info}{rule_info}"
-                                        with utils.AccountContext(cano):
-                                            api.send_telegram_message(msg)
-                                    
-                                        # 로그 기록 (시스템 로거 활용)
-                                        if context.SYSTEM_LOGGER:
-                                            context.SYSTEM_LOGGER(f"[체결 확인] {type_name} {name}({code}) {new_qty}주 (단가: {price_str})")
-                                    
-                                        # [추가] 매도 체결 시 AI 매매 복기 실행
-                                        #  [2026-09-14] **자동매매(AUTO) 매도에만** 보낸다. 프롬프트는 모든 거래를
-                                        #   시스템 매매로 전제하므로, 수동·예약·외부 매도는 운용자 판단인데도
-                                        #   "점수 0점 종목의 시간외 비정상 진입·프로세스 결함"으로 읽힌다(실측:
-                                        #   애프터마켓 테스트 수동 매매 1주). 그런 리포트가 쌓이면 진짜 결함이 묻힌다.
-                                        #   판정은 is_system_trade 하나(재기동에도 살아남는 '(AUTO)' 표기).
-                                        if type_name == "매도" and found_record \
-                                                and is_system_trade(found_record.get('type'), odno):
-                                            #  [Fix 2026-09-04] 계좌 컨텍스트를 제출 스레드에서
-                                            #   싸서 넘긴다. 복기는 db.get_latest_buy_trade 로
-                                            #   매수 시점·점수를 읽는데, 그 조회는 계좌로 갈린다
-                                            #   (b7fea18). 맨 스레드로 띄우면 threading.local 이
-                                            #   상속되지 않아 수동 계좌를 뒤지고, 자동매매가 산
-                                            #   종목의 매수 기록을 못 찾아 리포트가 '알 수 없음'이
-                                            #   된 채로 AI 에게 넘어간다.
-                                            #   캡처는 그 체결의 계좌(cano) 안에서 해야 한다 —
-                                            #   위의 AccountContext 는 이미 닫혔고, 감시 루프의
-                                            #   기본값을 싸 봐야 같은 실수를 반복한다.
-                                            with utils.AccountContext(cano):
-                                                _autopsy = utils.inherit_account_context(self._send_trading_autopsy)
-                                            threading.Thread(target=_autopsy, args=(code, name, found_record), daemon=True).start()
-
-                                    else:
-                                        logger.debug(f"[Init] 체결 내역 동기화: {name} {tot_ccld_qty}주 (ODNO: {odno})")
-                                        if config.FILE_DEBUG_LEVEL == "DEBUG": logger.debug(f"[ORDER_DEBUG] 초기화 중이라 알림 스킵됨: {odno}")
-
-                                    # [추가] 수동매매 제한 종목 자동 연동 (initial 동기화 포함 → 재시작 시 당일 수동 매수 복원)
-                                    #        알림 발송 여부(initial)와 무관하게 항상 수행한다.
-                                    # 매수: 외부(앱/HTS) 주문이고 시스템이 낸 주문(ODNO)이 아닐 때만 제한 등록
-                                    #  [2026-09-07] 주문번호는 당일 채번이라 날짜와 짝지어야
-                                    #   유일하다([[odno-daily-reset]]). 날짜를 안 주면 무중단
-                                    #   운용에서 어제의 시스템 주문번호가 오늘 외부 주문을
-                                    #   가리켜, 수동매매 제한 등록이 조용히 건너뛰어진다.
-                                    if actual_reason == "앱(MTS)/HTS 외부 주문 감지" and type_name and "매수" in type_name \
-                                            and not is_system_odno(
-                                                odno, on_date=_odno_scope_date(item, trade_time_str)):
-                                        try:
-                                            add_restricted_stock(code, name, "수동매매", is_overseas=is_overseas_trade, cano=cano, acnt=acnt, account_type=_current_account_type(cano, acnt))
-                                        except Exception as e:
-                                            logger.error(f"수동매매 제한 종목 등록 중 오류: {e}")
-
-                                    # 매도: 비동기로 잔고 재확인(재시도) 후 전량 매도 시 해당 계좌 제한 해제
-                                    if type_name and "매도" in type_name:
-                                        threading.Thread(
-                                            target=self._release_restriction_when_flat,
-                                            args=(code, cano, acnt, is_overseas_trade,
-                                                  current_aux_epoch()),
-                                            daemon=True,
-                                            name=f"RestrictionCheck-{code}").start()
-
-                                    # 상태 업데이트
-                                    with self._lock:
-                                        self.order_status[order_key] = tot_ccld_qty
-                                
-                                    # DB 저장
-                                    #  odno 는 당일 채번이라 날짜 없이는 유일하지 않다(위 order_key 주석).
-                                    #  전체 이력에서 찾으면 몇 달 전 같은 번호 때문에 오늘 체결이
-                                    #  '이미 있음'으로 판정돼 DB 에 영영 남지 않는다.
-                                    #  판정 일자는 **이 행이 실제로 저장될 일자**여야 한다 —
-                                    #  trade_time_str 은 위에서 시간 역전 보정을 거치므로 ord_dt 와
-                                    #  다를 수 있고, 어긋나면 같은 체결이 두 번 적재된다.
+                                    # DB 중복 확인 및 저장을 알림·외부 스레드·order_status 전진보다 먼저 수행한다.
+                                    #  (실패 시 다음 주기가 알림/스레드 중복 없이 안전하게 재시도한다.)
                                     try:
                                         _already = db_manager.db.check_trade_exists(
                                             odno, "체결", on_date=_odno_scope_date(item, trade_time_str))
                                     except Exception as _ce:
-                                        #  모르면 적지 않는다 — 중복 체결 행은 되돌릴 수 없고
-                                        #  실현손익을 이중 계상한다. 다음 주기가 같은 내역을
-                                        #  다시 훑으므로 스스로 낫는다.
+                                        #  모르면 적지도 않고 상태도 올리지 않는다 — 다음 주기가
+                                        #  같은 내역을 다시 훑어 스스로 복구된다.
                                         logger.warning(f"[체결] {name}({code}) {odno} 중복 여부를 "
                                                        f"확인하지 못해 이번 주기 기록을 미룹니다: {_ce}")
-                                        _already = True
+                                        has_error = True
+                                        continue
                                     if not _already:
                                         if config.FILE_DEBUG_LEVEL == "DEBUG":
                                             logger.debug(f"[ORDER_DEBUG] DB 저장 시도: {odno}")
@@ -1122,7 +1074,11 @@ class ConclusionMonitor:
                                         #   (매입가·체결가·수량)을 그 자리에서 계산해 보이기 때문이다.
                                         #   외부·예약 매도는 위에서 원장 평단(_bp)을 구해 두었다.
                                         with utils.AccountContext(cano):
-                                            db_manager.db.insert_trade(db_type_name, code, name, tot_ccld_qty, fill_price, odno, order_status="체결", reason=reason_to_save, custom_time=trade_time_str, profit_amt=profit_amt, profit_rate=profit_rate, score=score, stop_loss_rate=stop_loss_rate, buy_price=_bp, cost_amt=_cost_amt)
+                                            _inserted = db_manager.db.insert_trade(db_type_name, code, name, tot_ccld_qty, fill_price, odno, order_status="체결", reason=reason_to_save, custom_time=trade_time_str, profit_amt=profit_amt, profit_rate=profit_rate, score=score, stop_loss_rate=stop_loss_rate, buy_price=_bp, cost_amt=_cost_amt)
+                                        if _inserted is False:
+                                            logger.warning(f"[체결] {name}({code}) {odno} DB 저장 실패 — 다음 주기에 재시도합니다")
+                                            has_error = True
+                                            continue
 
                                         # [추가] 매매일지 웹서버로 즉시 전송을 깨운다.
                                         #  적재 자체는 insert_trade 가 같은 트랜잭션에서 끝냈으므로
@@ -1132,7 +1088,6 @@ class ConclusionMonitor:
                                             journal_sync.trigger()
                                         except Exception as _je:
                                             logger.debug(f"[Journal] 즉시 전송 트리거 실패(무시): {_je}")
-
 
                                         # [추가] 시장가 주문 등의 경우를 위해 원 주문(접수)의 단가도 체결가로 업데이트
                                         # 원본 '접수' 기록을 보존하기 위해 order_status는 덮어쓰지 않음
@@ -1144,33 +1099,58 @@ class ConclusionMonitor:
                                                 odno, price=fill_price,
                                                 on_date=_odno_scope_date(item, trade_time_str))
                                     else:
-                                        # [Fix] 부분체결이 여러 폴링 주기에 걸치면(30주 → 100주) 두 번째부터
-                                        #  '이미 체결 행이 있다'는 이유로 통째로 스킵되어, trades에는 첫 관측
-                                        #  수량만 남고 나머지 증분이 유실됐다. 성과 지표(PF·승률·누적손익),
-                                        #  손절률 수량가중평균, 매매일지 전송이 모두 그만큼 어긋난다.
-                                        #  tot_ccld_qty는 누적값이므로, 기존 체결 행의 수량·평균단가를 최신
-                                        #  누적으로 갱신한다(행을 늘리지 않아 odno 단위 조회는 그대로 동작).
-                                        #  '접수' 행은 주문 수량을 보존해야 하므로 where_status로 분리한다.
-                                        #  [Fix 2026-09-03] 손익도 함께 갱신한다. 종전에는 수량·단가만
-                                        #   고치고 profit_amt 는 **첫 관측 시점의 수량으로 계산된 값**
-                                        #   그대로 남았다(실측: 30주 관측 후 100주 체결 → 실현손익 70%
-                                        #   과소). 그 값은 성과 지표뿐 아니라
-                                        #   db.get_realized_profit_between 을 지나 **입출금 판정**까지
-                                        #   간다 — 실현손익을 적게 세면 그 차액이 가짜 입금으로 둔갑해
-                                        #   자산 기준선이 밀린다([[daily-asset-baseline-transfers]]).
-                                        #   profit_rate 는 수량과 무관해 값이 같지만, 산식이 바뀌어도
-                                        #   따라오도록 함께 넘긴다.
                                         _p_amt, _p_rate, _p_cost = _recalc_realized(
                                             origin_trade, fill_price, tot_ccld_qty,
                                             is_overseas_trade, None, None)
-                                        db_manager.db.update_trade(odno, qty=tot_ccld_qty, price=fill_price,
-                                                                   profit_amt=_p_amt, profit_rate=_p_rate,
-                                                                   cost_amt=_p_cost,
-                                                                   where_status="체결",
-                                                                   on_date=_odno_scope_date(item, trade_time_str))
+                                        if db_manager.db.update_trade(odno, qty=tot_ccld_qty, price=fill_price,
+                                                                      profit_amt=_p_amt, profit_rate=_p_rate,
+                                                                      cost_amt=_p_cost,
+                                                                      where_status="체결",
+                                                                      on_date=_odno_scope_date(item, trade_time_str)) is False:
+                                            logger.warning(f"[체결] {name}({code}) {odno} 부분체결 갱신 실패 — 다음 주기에 재시도합니다")
+                                            has_error = True
+                                            continue
                                         logger.debug(
                                             f"[ORDER_DEBUG] 부분체결 누적 갱신: {odno} → {tot_ccld_qty}주 "
                                             f"@ {avg_price} (손익 {_p_amt})")
+
+                                    # DB 저장/갱신이 끝난 뒤에만 order_status 와 부수 효과(알림·스레드)를 수행한다.
+                                    with self._lock:
+                                        self.order_status[order_key] = tot_ccld_qty
+
+                                    if not initial:
+                                        msg = f"✅ {title_tag} {name}({code})\n수량: {new_qty}주\n단가: {price_str}\n금액: {amt_str}\n주문번호: {utils.format_order_no(odno)}{profit_msg}{reason_msg}{cur_info}{strategy_info}{rule_info}"
+                                        with utils.AccountContext(cano):
+                                            api.send_telegram_message(msg)
+
+                                        # 로그 기록 (시스템 로거 활용)
+                                        if context.SYSTEM_LOGGER:
+                                            context.SYSTEM_LOGGER(f"[체결 확인] {type_name} {name}({code}) {new_qty}주 (단가: {price_str})")
+
+                                        if type_name == "매도" and found_record \
+                                                and is_system_trade(found_record.get('type'), odno):
+                                            with utils.AccountContext(cano):
+                                                _autopsy = utils.inherit_account_context(self._send_trading_autopsy)
+                                            threading.Thread(target=_autopsy, args=(code, name, found_record), daemon=True).start()
+                                    else:
+                                        logger.debug(f"[Init] 체결 내역 동기화: {name} {tot_ccld_qty}주 (ODNO: {odno})")
+                                        if config.FILE_DEBUG_LEVEL == "DEBUG": logger.debug(f"[ORDER_DEBUG] 초기화 중이라 알림 스킵됨: {odno}")
+
+                                    if actual_reason == "앱(MTS)/HTS 외부 주문 감지" and type_name and "매수" in type_name \
+                                            and not is_system_odno(
+                                                odno, on_date=_odno_scope_date(item, trade_time_str)):
+                                        try:
+                                            add_restricted_stock(code, name, "수동매매", is_overseas=is_overseas_trade, cano=cano, acnt=acnt, account_type=_current_account_type(cano, acnt))
+                                        except Exception as e:
+                                            logger.error(f"수동매매 제한 종목 등록 중 오류: {e}")
+
+                                    if type_name and "매도" in type_name:
+                                        threading.Thread(
+                                            target=self._release_restriction_when_flat,
+                                            args=(code, cano, acnt, is_overseas_trade,
+                                                  current_aux_epoch()),
+                                            daemon=True,
+                                            name=f"RestrictionCheck-{code}").start()
                             except Exception as _ie:
                                 #  이 건만 건너뛴다. 다만 조용히 넘기지 않는다 — 연속
                                 #  에러로 세어져 Kill Switch(is_healthy)에 실린다.
@@ -1182,7 +1162,9 @@ class ConclusionMonitor:
                                     exc_info=True)
                                 continue
                 except Exception as e:
-                    logger.error(f"계좌({cano}) 체결 확인 중 오류: {e}")
+                    from core.session import _mask_account
+                    _masked = cano if cano == "PAPER" else _mask_account(cano)
+                    logger.error(f"계좌({_masked}) 체결 확인 중 오류: {e}")
                     has_error = True
         except Exception as e:
             logger.error(f"체결 확인 중 오류 발생: {e}")
@@ -1254,7 +1236,8 @@ class ConclusionMonitor:
             return
         self._handle_simulation_fill(
             trader, trade, odno, code, int(fill['qty']), "가상 체결 원장 확인",
-            confirmed_fill={'price': fill['price'], 'qty': fill['qty']})
+            confirmed_fill={'price': fill['price'], 'qty': fill['qty'],
+                            'status': fill.get('status')})
 
     def _handle_simulation_fill(self, trader, trade, odno, code, qty, reason, confirmed_fill=None):
         """모의투자·가상투자 체결 처리 핸들러.
@@ -1468,8 +1451,13 @@ class ConclusionMonitor:
 
             # 4. 상태 업데이트 (메모리) - DB 저장 성공 시에만 수행하여 재시도 보장
             if success_db:
-                logger.debug(f"[ORDER_DEBUG] 메모리 상태 업데이트(FILLED): {odno}")
-                trader.update_order_status(code, odno, OrderStatus.FILLED)
+                _end_status = OrderStatus.FILLED
+                if ws_fill and str(ws_fill.get('status') or '').lower() in ('cancelled', 'failed'):
+                    # 부분 체결 후 취소/실패 종결된 주문은 CANCELED 로 정리해 잔여 보유의
+                    # trailing_stops / half_tp_status 를 유지한다.
+                    _end_status = OrderStatus.CANCELED
+                logger.debug(f"[ORDER_DEBUG] 메모리 상태 업데이트({_end_status}): {odno}")
+                trader.update_order_status(code, odno, _end_status)
             else:
                 with self._lock:
                     self.processed_sim_fills.discard(odno)

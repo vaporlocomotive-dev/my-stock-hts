@@ -79,6 +79,7 @@ class AutoTrader(TraderReportingMixin, TraderMarketRiskMixin, TraderAccountSyncM
             if cls._instance is None:
                 cls._instance = super(AutoTrader, cls).__new__(cls)
                 cls._instance._lock = threading.RLock() # [추가] 스레드 동기화 락
+                cls._instance._lifecycle_lock = threading.RLock()
                 cls._instance.is_running = False
                 cls._instance.thread = None
                 cls._instance.logs = []

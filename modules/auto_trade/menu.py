@@ -797,6 +797,8 @@ def _ask_restriction_scope(current=None):
     if choice == "0" and current:
         return "keep"
     if choice == "2":
+        if getattr(config.session, 'is_paper', False):
+            return config.session.cano, config.session.acnt_prdt_cd, "가상투자"
         if getattr(config.session, 'is_toss', False):
             return config.session.cano, config.session.acnt_prdt_cd, "토스"
         return (getattr(config.session, 'auto_cano', config.session.cano),
@@ -804,7 +806,7 @@ def _ask_restriction_scope(current=None):
                 "한투-자동")
     if choice == "3":
         account_type = Prompt.ask("계좌종류 선택",
-                                  choices=["모의", "한투-자동", "한투-수동", "토스"],
+                                  choices=["가상투자", "모의", "한투-자동", "한투-수동", "토스"],
                                   default="한투-자동")
         return Prompt.ask("계좌 앞 8자리"), Prompt.ask("계좌 뒤 2자리", default="01"), account_type
     # 1(전체 계좌)과, choices 를 벗어난 답은 전체 계좌로 본다 — 종전 추가 화면과 같은 기조다

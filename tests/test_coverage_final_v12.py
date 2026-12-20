@@ -141,7 +141,8 @@ def test_telegram_cmd_scan():
     """
     bot = TelegramCommander()
     if hasattr(bot, '_cmd_scan'):
-        with patch('modules.telegram_bot.bot_executor.submit') as mock_submit, \
+        with patch.dict('sys.modules', {'tradingview_screener': MagicMock()}), \
+             patch('modules.telegram_bot.bot_executor.submit') as mock_submit, \
              patch.object(bot, '_send_reply') as mock_reply:
             bot._cmd_scan(["KOSPI"])
             mock_submit.assert_called_once()      # 실제 스캔은 실행되지 않는다

@@ -68,9 +68,10 @@ def test_a_worker_born_from_that_prefix_lands_on_the_right_side(parent, expected
 
 
 def test_both_prefetch_pools_carry_the_prefix():
-    """두 갈래(WS/REST 예열 · yfinance 폴백) 모두 물려줘야 한다 — 한쪽만 고치면 반만 산다.
+    """예열 함수(WS/REST 예열)의 스레드풀이 접두어 규칙을 물려주는지 검증한다.
 
-    줄 단위로 세지 않는다(생성자가 여러 줄로 나뉜다). 구문으로 본다.
+    (2026-12-19: yfinance 폴백은 전역 _YF_LOCK 으로 직렬화되므로 별도 5-스레드풀을 제거해
+     ThreadPoolExecutor 가 1개만 남는다.)
     """
     import ast
 
@@ -81,7 +82,7 @@ def test_both_prefetch_pools_carry_the_prefix():
     pools = [n for n in ast.walk(fn)
              if isinstance(n, ast.Call)
              and getattr(n.func, "attr", getattr(n.func, "id", None)) == "ThreadPoolExecutor"]
-    assert len(pools) == 2, f"예열 함수의 풀이 {len(pools)}개다 — 검사가 낡았다"
+    assert len(pools) == 1, f"예열 함수의 풀이 {len(pools)}개다 — 검사가 낡았다"
     for call in pools:
         kw = {k.arg for k in call.keywords}
         assert "thread_name_prefix" in kw, \

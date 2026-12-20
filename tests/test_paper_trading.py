@@ -67,6 +67,66 @@ def test_buy_sell_roundtrip_updates_cash_and_positions(paper):
     assert fill['profit_amt'] == pytest.approx(expected)
 
 
+def test_toss_market_data_reaches_the_virtual_ledger(paper, monkeypatch):
+    from brokers import realtime, toss_api
+    import main
+
+    monkeypatch.setenv("PAPER_MARKET_DATA", "toss")
+    config.session.initialize(mode="1")
+    assert config.session.is_paper and config.session.is_toss
+    assert config.session.cano == config.session.auto_cano == "PAPER"
+    assert config.session.toss_acc_num == "" and config.session.toss_account_seq is None
+
+    candle = {"timestamp": "2026-03-25T09:01:00+09:00", "openPrice": "70000",
+              "highPrice": "72000", "lowPrice": "70000", "closePrice": "71000", "volume": "10"}
+    monkeypatch.setattr(realtime, "_feed", None)
+    assert isinstance(realtime.get_feed(), realtime.TossPollingFeed)
+
+    with patch.object(toss_api, "get_access_token", return_value="test-token"), \
+         patch.object(toss_api, "resolve_account_seq") as resolve, \
+         patch.object(toss_api.requests, "get") as http_get, \
+         patch.object(toss_api.requests, "request") as http_request, \
+         patch.object(api, "krx_session_status_text", return_value=(True, "test")), \
+         patch("modules.holiday_calendar_update.is_due", return_value=False), \
+         patch("api.toss._toss_krx_regular_bounds", return_value=((9, 0), (15, 30))):
+        assert main.preflight_check()
+        http_get.return_value.status_code = 200
+        http_get.return_value.json.side_effect = [
+            {"result": {"candles": [candle]}},
+            {"result": {"candles": []}},
+        ]
+        chart = api.get_chart_data("005930", period_type="intraday")
+        close = chart.iloc[-1]["close"]
+        assert close == 71000
+        assert http_get.call_count == 2
+        for request in http_get.call_args_list:
+            assert request.args[0].endswith("/api/v1/candles")
+            assert request.kwargs["params"]["interval"] == "1m"
+            assert "X-Tossinvest-Account" not in request.kwargs["headers"]
+
+        assert api.place_order("domestic", "buy", "005930", 1, close, "00")["rt_cd"] == "0"
+        assert paper.get_fills()[-1]["price"] == close
+        resolve.assert_not_called()
+        http_request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        lambda client: client.get_accounts(),
+        lambda client: client.get_holdings(),
+        lambda client: client.create_order("005930", "BUY", quantity=1, price=71000),
+    ],
+)
+def test_toss_broker_blocks_private_requests_in_paper_mode(paper, endpoint):
+    from brokers import toss_api
+
+    with patch.object(toss_api, "get_access_token") as token, \
+         pytest.raises(toss_api.TossApiError, match="paper-read-only"):
+        endpoint(toss_api)
+    token.assert_not_called()
+
+
 def test_limit_fill_matches_backtest_execution_price(paper):
     """지정가 체결가가 **백테스트 체결가와 같은 자리**여야 한다 (슬리피지 이중 부과 금지).
 
@@ -667,3 +727,64 @@ def test_어디에도_없으면_종전대로_코드다(paper, monkeypatch):
     _watchlist(monkeypatch)
     assert paper.place_order('buy', '005930', 1, 70000)['rt_cd'] == '0'
     assert _position_name(paper, '005930') == '005930'
+
+
+def test_mode1_toss_session_startup_summary_and_missing_key_warning(monkeypatch, capsys):
+    """mode=1 + PAPER_MARKET_DATA=toss 초기화 시 키 누락 경고와 토스 시세 요약을 출력한다."""
+    from core.session import SessionManager
+
+    monkeypatch.setenv("PAPER_MARKET_DATA", "toss")
+    monkeypatch.delenv("TOSS_APP_KEY", raising=False)
+    monkeypatch.delenv("TOSS_APP_SECRET", raising=False)
+    s = SessionManager()
+    with patch.object(s, "_activate_paper_mode"):
+        s.initialize(mode="1")
+    out_missing = capsys.readouterr().out
+    assert "TOSS_APP_KEY" in out_missing and "MISSING" in out_missing and "경고" in out_missing
+
+    monkeypatch.setenv("TOSS_APP_KEY", "TEST_T_KEY")
+    monkeypatch.setenv("TOSS_APP_SECRET", "TEST_T_SEC")
+    s2 = SessionManager()
+    with patch.object(s2, "_activate_paper_mode"):
+        s2.initialize(mode="1")
+    out_ok = capsys.readouterr().out
+    assert "TOSS_APP_KEY 상태: OK" in out_ok
+    assert "TEST_T_KEY" not in out_ok and "TEST_T_SEC" not in out_ok
+
+
+def test_toss_daily_short_selling_error_returns_empty(monkeypatch):
+    """토스 공매도 조회 예외 시 빈 리스트로 안전 폴백해야 한다."""
+    from brokers import toss_api
+
+    monkeypatch.setattr(config.session, "is_toss", True, raising=False)
+    with patch.object(toss_api, "get_short_selling", side_effect=toss_api.TossApiError("err", "fail", status=500)):
+        assert api.get_daily_short_selling("005930", limit=10) == []
+
+
+def test_paper_toss_account_labels_stay_virtual(monkeypatch):
+    """is_paper=True & is_toss=True 일 때 계좌 라벨이 토스가 아닌 가상투자/가상 계좌로 표시되어야 한다."""
+    from types import SimpleNamespace
+    from modules.auto_trade import common as at_common
+    from modules.auto_trade import menu as at_menu
+    from modules.telegram_bot import TelegramCommander
+
+    monkeypatch.setattr(config.session, "is_paper", True, raising=False)
+    monkeypatch.setattr(config.session, "is_toss", True, raising=False)
+    monkeypatch.setattr(config.session, "cano", "PAPER", raising=False)
+    monkeypatch.setattr(config.session, "acnt_prdt_cd", "", raising=False)
+    monkeypatch.setattr(config.session, "auto_cano", "PAPER", raising=False)
+
+    assert at_common._current_account_type("PAPER", "") == "가상투자"
+
+    monkeypatch.setattr(at_menu.Prompt, "ask", lambda *a, **k: "2")
+    assert at_menu._ask_restriction_scope() == ("PAPER", "", "가상투자")
+
+    bot = TelegramCommander.__new__(TelegramCommander)
+    bot.trader = SimpleNamespace(is_running=False)
+    cfg_paper = bot._get_strategy_config()
+    assert "• 운용 계좌: PAPER (가상투자)" in cfg_paper
+
+    monkeypatch.setattr(config.session, "is_paper", False, raising=False)
+    monkeypatch.setattr(config.session, "auto_cano", "77777777", raising=False)
+    cfg_toss = bot._get_strategy_config()
+    assert "• 운용 계좌: 77777777 (토스)" in cfg_toss

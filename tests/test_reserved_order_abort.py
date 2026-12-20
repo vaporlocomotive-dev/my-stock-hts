@@ -39,7 +39,7 @@ class _Recorder:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, order_id, status, odno=None, fail_reason=None):
+    def __call__(self, order_id, status, odno=None, fail_reason=None, expected_status=None):
         self.calls.append((order_id, status, fail_reason))
 
     @property

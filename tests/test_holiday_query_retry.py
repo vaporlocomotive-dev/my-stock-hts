@@ -233,3 +233,26 @@ def test_폐장일_다음의_직전_거래일을_바르게_짚는다():
     from datetime import datetime
     # 2028-12-30(토) 에 물으면 12/29 는 폐장이므로 12/28(목)이 답이다.
     assert api.last_trading_day(datetime(2028, 12, 30), 'KR') == "20281228"
+
+
+def test_토스모드_미국_장중_자정넘김_구간도_미국날짜로_달력을_조회한다(monkeypatch):
+    """00:00~06:00 KST 에는 한국 날짜가 ET+1 이지만 is_us_holiday_on(ET날짜) 가 토스 미국 달력을 조회해야 한다."""
+    from datetime import datetime as _real
+
+    class _Overnight(_real):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is not None:
+                # 2026-09-08 17:00 UTC == 2026-09-08 13:00 EDT (화요일 장중)
+                return cls(2026, 9, 8, 17, 0, 0, tzinfo=tz)
+            # 로컬 KST 는 이미 2026-09-09 02:00 (수요일)
+            return cls(2026, 9, 9, 2, 0, 0)
+
+    monkeypatch.setattr(mc, "datetime", _Overnight)
+    monkeypatch.setattr(config.session, "is_toss", True, raising=False)
+    with patch("brokers.toss_api.get_market_calendar",
+               return_value={"today": {"date": "2026-09-08", "regularMarket": {"open": "09:30"}}}) as mock_cal:
+        assert api.is_us_holiday_on("20260908") is False
+    mock_cal.assert_called_once_with("US", "2026-09-08")
+    assert mc._HOLIDAY_CACHE["US_20260908"] is False
+    assert api.holiday_answer_provisional("20260908", country="US") is False

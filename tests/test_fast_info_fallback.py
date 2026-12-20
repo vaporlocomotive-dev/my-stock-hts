@@ -85,7 +85,8 @@ def test_no_tv_mapping_skips_tvdatafeed():
 
 def test_screener_not_used_for_mapped_symbols():
     """회귀: 매핑 심볼을 스크리너로 조회하지 않는다(3.x에 get_tickers가 없어 항상 실패했다)."""
-    with patch('tradingview_screener.Query') as mq, \
+    mq = MagicMock()
+    with patch.dict('sys.modules', {'tradingview_screener': MagicMock(Query=mq, Column=MagicMock())}), \
          patch.object(api.yf, 'Ticker') as mt:
         mt.return_value.fast_info = _fi()
         api.get_yf_fast_info("GC=F")
@@ -97,7 +98,8 @@ def test_screener_still_used_for_plain_stock():
     df = pd.DataFrame([{'close': 100.0, 'change_abs': 2.0, 'volume': 10,
                         'High.52Week': 120.0, 'premarket_close': None,
                         'postmarket_close': 101.0}])
-    with patch('tradingview_screener.Query') as mq:
+    mq = MagicMock()
+    with patch.dict('sys.modules', {'tradingview_screener': MagicMock(Query=mq, Column=MagicMock())}):
         chain = mq.return_value.set_markets.return_value.select.return_value \
                   .where.return_value.limit.return_value
         chain.get_scanner_data.return_value = (1, df)
@@ -179,9 +181,12 @@ def test_stale_not_reused_beyond_grace():
 # ==========================================================
 
 def test_tvdatafeed_quote_uses_last_two_closes():
+    from types import SimpleNamespace
     tv = MagicMock()
     tv.get_hist.return_value = _tv_df([100.0, 101.0, 102.0])
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv):
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv):
         got = api._fast_info_via_tvdatafeed("TVC:DXY")
 
     assert got['last_price'] == 102.0
@@ -195,17 +200,23 @@ def test_tvdatafeed_quote_uses_last_two_closes():
 
 
 def test_tvdatafeed_quote_requires_two_bars():
+    from types import SimpleNamespace
     tv = MagicMock()
     tv.get_hist.return_value = _tv_df([100.0])
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv):
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv):
         assert api._fast_info_via_tvdatafeed("TVC:DXY") is None
 
 
 def test_tvdatafeed_quote_negative_cache_skips_retry():
     """실패한 심볼을 매 호출마다 재조회하면 웹소켓 재연결로 화면이 느려진다."""
+    from types import SimpleNamespace
     tv = MagicMock()
     tv.get_hist.return_value = None
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv):
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv):
         assert api._fast_info_via_tvdatafeed("TVC:DXY") is None
         assert api._fast_info_via_tvdatafeed("TVC:DXY") is None
     assert tv.get_hist.call_count == 1

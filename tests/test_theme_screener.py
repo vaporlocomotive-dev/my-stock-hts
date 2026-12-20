@@ -43,19 +43,43 @@ def test_timeout_still_retries_before_giving_up():
 # 쿼리 생성은 화면·텔레그램이 공유하는 단일 지점이다
 # ─────────────────────────────────────────────
 
+def _screener_col_stub():
+    class _Col:
+        """비교 연산이 되는 최소 Column 대역 — MagicMock 은 '>' 를 못 받는다."""
+        def __init__(self, name): self.name = name
+        def _cmp(self, other): return f"{self.name}?"
+        __gt__ = __lt__ = __ge__ = __le__ = __eq__ = __ne__ = _cmp
+        def between(self, *a): return self.name
+        def isin(self, *a): return self.name
+        def has(self, *a): return self.name
+        def has_none_of(self, *a): return self.name
+        __hash__ = None
+    return _Col
+
+
 @pytest.mark.parametrize("market", ["korea", "america"])
 def test_every_preset_builds_a_query(market):
-    for pid in ta.SCREENER_PRESETS:
-        q, post = ta.build_screener_query(market, pid)
-        assert q is not None, f"{market}/{pid} 쿼리 생성 실패"
-        assert callable(post)
+    q = MagicMock()
+    q.set_markets.return_value = q
+    q.select.return_value = q
+    q.where.return_value = q
+    q.order_by.return_value = q
+    q.limit.return_value = q
+    fake_tvs = MagicMock(Query=MagicMock(return_value=q), Column=_screener_col_stub())
+    with patch.dict('sys.modules', {'tradingview_screener': fake_tvs}):
+        for pid in ta.SCREENER_PRESETS:
+            built, post = ta.build_screener_query(market, pid)
+            assert built is not None, f"{market}/{pid} 쿼리 생성 실패"
+            assert callable(post)
 
 
 def test_menu_numbers_all_map_to_real_presets():
-    for mk, pids in ta.SCREENER_MENU_TO_ID.items():
-        for pid in pids:
-            assert pid in ta.SCREENER_PRESETS, f"메뉴 {mk} 가 없는 프리셋 {pid} 을 가리킨다"
-            assert ta.screener_condition_str("korea", pid), f"{pid} 조건 설명이 비었다"
+    fake_tvs = MagicMock(Column=_screener_col_stub())
+    with patch.dict('sys.modules', {'tradingview_screener': fake_tvs}):
+        for mk, pids in ta.SCREENER_MENU_TO_ID.items():
+            for pid in pids:
+                assert pid in ta.SCREENER_PRESETS, f"메뉴 {mk} 가 없는 프리셋 {pid} 을 가리킨다"
+                assert ta.screener_condition_str("korea", pid), f"{pid} 조건 설명이 비었다"
 
 
 def test_noise_filter_keeps_ordinary_stocks_and_drops_vehicles():

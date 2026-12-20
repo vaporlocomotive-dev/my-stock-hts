@@ -20,6 +20,8 @@ RUN_SH = os.path.join(ROOT, "run.sh")
 
 def _is_installed(name, extra_path):
     """run.sh 의 _is_installed 함수만 떼어 같은 셸에서 실행한다."""
+    if os.name == "nt":
+        pytest.skip("run.sh POSIX 셸 함수 테스트 — Windows 에서는 WSL bash 와 경로가 호환되지 않음")
     script = textwrap.dedent(f"""
         PYTHON_PATH="{sys.executable}"
         eval "$(sed -n '/^_is_installed() {{/,/^}}/p' "{RUN_SH}")"

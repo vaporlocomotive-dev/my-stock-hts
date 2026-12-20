@@ -72,7 +72,7 @@ def _order_row():
 def _execute(status_ok):
     mon = reserved_order_monitor.ReservedOrderMonitor()
     with patch('modules.reserved_order_monitor.db_manager.db.update_reserved_order_status',
-               return_value=status_ok) as upd, \
+               side_effect=lambda oid, st, *a, **k: True if st == 'PROCESSING' else status_ok) as upd, \
          patch('modules.reserved_order_monitor.api.place_order',
                return_value={'rt_cd': '0', 'output': {'ODNO': 'ODNO-9'}}), \
          patch('modules.reserved_order_monitor.api.send_telegram_message'), \

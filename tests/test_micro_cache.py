@@ -62,9 +62,8 @@ def test_get_current_price_data_uses_micro_cache(mock_call_api):
             res3 = api.get_current_price_data("005930", is_overseas=False)
             assert mock_call_api.call_count == 4  # 캐시 만료로 다시 API가 호출되어야 함 (총 4회)
 
-@patch('tradingview_screener.Query')
 @patch('api.yf.Ticker')
-def test_get_yf_fast_info_uses_micro_cache(mock_ticker, mock_query):
+def test_get_yf_fast_info_uses_micro_cache(mock_ticker):
     """3. get_yf_fast_info 함수가 yfinance 통신을 캐싱하여 중복을 방지하는지 검증
 
     [Fix] call_count 전체가 아니라 'AAPL' 호출만 센다. @patch('api.yf.Ticker')는 api 모듈의
@@ -84,14 +83,14 @@ def test_get_yf_fast_info_uses_micro_cache(mock_ticker, mock_query):
     mock_ticker.return_value.fast_info = mock_fast_info
     
     # TV Screener 강제 실패 유도 (yfinance Fallback 정상 작동 확인용)
-    mock_query.side_effect = Exception("Force Fallback")
+    fake_tvs = MagicMock(Query=MagicMock(side_effect=Exception("Force Fallback")))
+    with patch.dict('sys.modules', {'tradingview_screener': fake_tvs}):
+        # 첫 호출
+        info1 = api.get_yf_fast_info("AAPL")
+        assert info1["last_price"] == 150.0
+        assert _aapl_calls() == 1
 
-    # 첫 호출
-    info1 = api.get_yf_fast_info("AAPL")
-    assert info1["last_price"] == 150.0
-    assert _aapl_calls() == 1
-
-    # 두 번째 호출 (캐시 적중)
-    info2 = api.get_yf_fast_info("AAPL")
-    assert info2["last_price"] == 150.0
-    assert _aapl_calls() == 1 # 추가 객체 생성 및 통신이 없어야 함
+        # 두 번째 호출 (캐시 적중)
+        info2 = api.get_yf_fast_info("AAPL")
+        assert info2["last_price"] == 150.0
+        assert _aapl_calls() == 1 # 추가 객체 생성 및 통신이 없어야 함

@@ -373,9 +373,9 @@ def _append_smart_money_signal(df, code, is_overseas, lag=None):
         df['smart_money'] = False
         return df
 
-# 실매매의 52주 창 정의(analysis._w52_high_low)와 같은 값. 여기서 다시 적지 않는다.
-_W52_DAYS = 365
-_W52_MIN_BARS = 200
+# 실매매의 52주 창 정의(core.indicators)와 같은 값. 여기서 다시 적지 않는다.
+_W52_DAYS = indicators.W52_DAYS
+_W52_MIN_BARS = indicators.W52_MIN_BARS
 
 
 def apply_w52_position(df):
@@ -396,12 +396,13 @@ def apply_w52_position(df):
     n = len(df)
     if n == 0:
         return df
-    # [Fix 2026-09-20] 0원 시·고·저 봉(거래정지일 — FDR 은 삼성전자 2018-04-30~05-03 을
-    #  O/H/L=0·종가만으로 준다)은 극값이 아니다. 그대로 두면 52주 저가가 0 이 되어 위치가
-    #  85% 로 뜨고, 실매매(core.indicators.w52_high_low)는 같은 봉을 버리므로 조립 파리티가
-    #  갈린다(2026-09-20 파리티 감사 20190430 삼성전자 3.0 vs 2.5). 양쪽 다 '양수 봉만' 본다.
-    hi_src = df['high'].where(df['high'] > 0)
-    lo_src = df['low'].where(df['low'] > 0)
+    # [Fix 2026-09-20 / 2026-12-20] 0원·부분 결측 봉은 극값이 아니다.
+    #  실매매(core.indicators._positive_bars)는 `high > 0 & low > 0` 인 봉만 남긴다.
+    #  고·저를 따로 마스크하면 `high > 0, low == 0` 같은 봉의 고가가 52주 고점에 섞이거나
+    #  `high == 0, low > 0` 봉이 유효 봉 수(cnt)를 부풀려 실매매와 갈라진다 — 동일 SSOT 마스크를 쓴다.
+    pos_mask = indicators.positive_bar_mask(df)
+    hi_src = df['high'].where(pos_mask)
+    lo_src = df['low'].where(pos_mask)
     dt = pd.to_datetime(df['date'].astype(str).str.replace('-', '', regex=False).str[:8],
                         format='%Y%m%d', errors='coerce') if 'date' in df.columns else None
     if dt is None or dt.isna().any() or not dt.is_monotonic_increasing:
@@ -419,7 +420,7 @@ def apply_w52_position(df):
         hi = hi_src.set_axis(dt).rolling(win, closed='both').max().to_numpy()
         lo = lo_src.set_axis(dt).rolling(win, closed='both').min().to_numpy()
         cnt = lo_src.set_axis(dt).rolling(win, closed='both').count().to_numpy()   # 양수 봉만 센다
-        short = cnt < _W52_MIN_BARS          # 52주를 못 채운 구간 → 보유 봉 전체
+        short = (cnt < _W52_MIN_BARS) | ~(hi > lo)   # 52주 미달·창 폭 0 → 보유 봉 전체(w52_band 규약)
         hi = pd.Series(np.where(short, hi_src.cummax(), hi), index=df.index)
         lo = pd.Series(np.where(short, lo_src.cummin(), lo), index=df.index)
 

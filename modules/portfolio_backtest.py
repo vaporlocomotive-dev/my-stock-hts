@@ -115,7 +115,7 @@ _BT_REASON = {
 
 def decide_sell(*, price, high, avg, sl_rate, atr_applied, is_bep, holding_days,
                 state, state_reason, raw_score, sell_check, ema60, atr,
-                roll_high_5=0.0, roll_high_10=0.0, cfg=None):
+                roll_high_5=None, roll_high_10=None, cfg=None):
     """백테스트의 청산 판정 — (sell: bool, reason: str).
 
     [2026-10-16] 판정 체인은 modules/exit_rules.evaluate_exit 하나다 — 실매매
@@ -1039,7 +1039,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                 from modules.auto_trade.engine import effective_callback
                 callback = effective_callback(ts_callback, (atr * ts_atr_mult / hwm) * 100,
                                               max_profit)
-            if ts_breakeven:
+            if ts_breakeven and ts_act_fn is None:
                 from modules.auto_trade.engine import (breakeven_activation_rate,
                                                        ts_activation_atr_mult)
                 armed = max_profit >= breakeven_activation_rate(atr, avg, ts_callback,
@@ -1071,13 +1071,13 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             sl_rate=_sl, atr_applied=_applied, is_bep=_bep,
             holding_days=holding_days, state=state, state_reason=state_reason,
             raw_score=raw_score, sell_check=sell_check, ema60=row.get(sell_ma_col),
-            atr=atr_val, roll_high_5=row.get("roll_high_5", 0),
-            roll_high_10=row.get("roll_high_10", 0),
+            atr=atr_val, roll_high_5=row.get("roll_high_5"),
+            roll_high_10=row.get("roll_high_10"),
             cfg={"use_atr": use_atr, "use_time_stop": False,
                  "time_stop_days": time_stop_days, "ts_act": ts_act_eff,
                  "time_stop_min": time_stop_min,
                  "ts_callback": ts_callback, "ts_atr_mult": ts_atr_mult,
-                 "ts_breakeven": ts_breakeven,
+                 "ts_breakeven": ts_breakeven and ts_act_fn is None,
                  "sell_score_limit": sell_score_limit,
                  "profit_lock_use": (day in profit_lock_dates
                                      if profit_lock_dates is not None else lock_use),
@@ -1287,7 +1287,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                 atr_applied=atr_applied, is_bep=is_bep, holding_days=holding_days,
                 state=state, state_reason=state_reason, raw_score=raw_score,
                 sell_check=sell_check, ema60=row.get(sell_ma_col), atr=row.get("ATR", 0),
-                roll_high_5=row.get("roll_high_5", 0), roll_high_10=row.get("roll_high_10", 0),
+                roll_high_5=row.get("roll_high_5"), roll_high_10=row.get("roll_high_10"),
                 cfg={"use_atr": use_atr, "use_time_stop": sw_time_stop,
                      "time_stop_days": sw_time_days, "ts_act": ts_act_eff,
                      "time_stop_min": sw_time_min, "time_stop_strict": sw_strict,
@@ -1542,7 +1542,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
         #  왕복 비용(매수+매도)을 매번 문다. 그래서 가드를 함께 잰다(아래 rotation 키).
         # 하루에 한 건만 교체한다. 여러 칸을 한꺼번에 갈아치우면 그날 하루의 점수
         #  스냅숏에 포트폴리오 전체를 거는 셈이 되고, 왕복 비용도 배로 문다.
-        if rotation and len(positions) >= slots:
+        if rotation and not halted_today and len(positions) >= slots:
             margin = float(rotation.get("margin", 2.0))
             min_days = int(rotation.get("min_days", 0))
             only_unarmed = bool(rotation.get("only_unarmed", False))
@@ -1570,6 +1570,21 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                     pos = positions[weakest]
                     row = rows[weakest][day]
                     price = row["close"]
+                    if heat_budget is not None:
+                        _lvl = _intraday_stop_level(pos, row, pos["high"], day, _ts_act_eff(pos, row))
+                        if heat_basis == "legacy":
+                            _wsl, _wa, _wb = _effective_sl(pos)
+                            if _wsl < 0:
+                                heat_budget += pos["qty"] * price * (abs(_wsl) / 100.0)
+                        else:
+                            if _lvl is not None:
+                                _stop = _lvl[0]
+                            else:
+                                _wsl, _wa, _wb = _effective_sl(pos)
+                                _stop = pos["avg"] * (1 + _wsl / 100.0) if _wsl < 0 else None
+                            if _stop is not None:
+                                _ref = pos["avg"] if heat_basis == "cost" else price
+                                heat_budget += pos["qty"] * max(0.0, _ref - _stop)
                     sell_price = utils.adjust_to_tick(price * (1 - slippage), False) or price
                     _sl, _atr_ap, _bep = _effective_sl(pos)
                     _do_sell(weakest, pos, day, sell_price, "교체",

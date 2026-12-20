@@ -68,6 +68,10 @@ CORE_TESTS = (
     "tests/test_audit_seed_notice.py",
     "tests/test_audit_common_conventions.py",
     "tests/test_audit_synergy_boundary.py",
+    # 보안 회귀
+    "tests/test_telegram_notify_security.py",
+    "tests/test_webchart_ci_and_audit_security.py",
+    "tests/test_webchart_reorder_delete.py",
 )
 
 

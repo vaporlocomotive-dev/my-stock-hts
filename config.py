@@ -3837,7 +3837,7 @@ _SENSITIVE_PATTERNS = [
 #  모든 레코드를 지나므로, 대다수인 '민감정보 없는 줄'을 문자열 검색으로 먼저 걷어낸다.
 _SENSITIVE_HINTS = ("crtfc_key", "cano", "accountno", "bearer ", "/bot", "appkey", "appsecret",
                     "app_key", "app_secret", "client_secret", "api_key", "x-api-key",
-                    "access_token", "authorization", "token=", "secret=")
+                    "access_token", "authorization", "token=", "secret")
 
 
 def mask_sensitive(text):

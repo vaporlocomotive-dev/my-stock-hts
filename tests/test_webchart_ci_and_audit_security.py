@@ -260,10 +260,17 @@ def test_webchart_html_removes_innerhtml_and_inline_cardclick(tmp_path, monkeypa
     ('{"accountNo": "1234567890"}', "1234567890"),
     ("url?client_secret=QS_SECRET_99&ok=1", "QS_SECRET_99"),
     ("url?access_token=QS_TOK_99&ok=1", "QS_TOK_99"),
+    ('{"secret": "JSON_SECRET_VAL"}', "JSON_SECRET_VAL"),
+    ("{'secret': 'DICT_SECRET_VAL'}", "DICT_SECRET_VAL"),
 ])
 def test_mask_sensitive_handles_case_and_json_dicts(sample, secret):
     out = config.mask_sensitive(sample)
     assert secret not in out
+
+
+def test_mask_sensitive_preserves_benign_secret_word_in_logs():
+    line = "[Info] secret rotation check completed cleanly"
+    assert config.mask_sensitive(line) == line
 
 
 def test_toss_resolve_account_seq_masks_account_in_log(caplog, monkeypatch):

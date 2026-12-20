@@ -68,6 +68,8 @@ CORE_TESTS = (
     "tests/test_audit_seed_notice.py",
     "tests/test_audit_common_conventions.py",
     "tests/test_audit_synergy_boundary.py",
+    # 회귀 가드 (52주 양수봉 파리티·0원 매수여력·시간청산/포트폴리오 백테스트)
+    "tests/test_round5_bugfixes.py",
 )
 
 

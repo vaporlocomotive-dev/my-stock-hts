@@ -633,8 +633,10 @@ def get_deposit_balance(cano=None, acnt_prdt_cd=None, skip_balance_check=False, 
         if deposit_account_val > res['deposit']:
             res['deposit'] = deposit_account_val
             
-    # D+2 예수금(매수여력) 결정: 주문가능금액이 있으면 그것을, 없으면 D+2 잔고를 사용
-    if res['order_possible'] > 0:
+    # D+2 예수금(매수여력) 결정: 주문가능금액이 조회됐으면(0원 포함) 그것을, 아니면 D+2 잔고를 사용
+    if order_possible_known:
+        res['d2_deposit'] = res['order_possible']
+    elif res['order_possible'] > 0:
         res['d2_deposit'] = res['order_possible']
     elif res['d2_real'] > 0:
         res['d2_deposit'] = res['d2_real']

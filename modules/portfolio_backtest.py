@@ -962,7 +962,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             # 보유 수량이 적으면(1주 등) 증액 비율 0.5로는 1주도 안 나온다 = 피라미딩 불발
             pyramid_blocked_qty0 += 1
             return False
-        add_price = utils.adjust_to_tick(price * (1 + slippage), False) or price
+        add_price = utils.adjust_to_tick(price * (1 + slippage), False, is_etf=_is_etf_code(code)) or price
         # 매수 수수료까지 감당할 수량으로 제한해 잔고 음수를 막는다.
         add_qty = min(add_qty, int(cash / (add_price * (1 + config.BUY_FEE_RATE))))
         add_sl = default_sl
@@ -1127,7 +1127,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             pending = pos.get("exit_pending")
             if pending:
                 op = row.get("open") or price
-                sell_price = utils.adjust_to_tick(op * (1 - slippage), False) or op
+                sell_price = utils.adjust_to_tick(op * (1 - slippage), False, is_etf=_is_etf_code(code)) or op
                 _do_sell(code, pos, day, sell_price, pending[0], holding_days,
                          pending[1], pending[2])
                 continue
@@ -1178,7 +1178,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                         # 체결가는 '그 시점의 현재가'(봉 종가)다. 선 위에서 체결됐다고
                         #  가정하면 실매매보다 유리해진다.
                         raw_px = row["close"] if (is_ts and bar_ts_defer == "close") else bc
-                        exec_price = utils.adjust_to_tick(raw_px * (1 - slippage), False) or raw_px
+                        exec_price = utils.adjust_to_tick(raw_px * (1 - slippage), False, is_etf=_is_etf_code(code)) or raw_px
                         intraday_exits += 1
                         _do_sell(code, pos, day, exec_price, hit[1], holding_days, mfe, hit[2])
                         done = True
@@ -1208,7 +1208,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                         intraday_mismatch += 1
                     # 갭하락으로 시가가 이미 선 아래면 그 시가가 체결가다.
                     raw = min(level, row["open"]) if (row.get("open") or 0) > 0 else level
-                    exec_price = utils.adjust_to_tick(raw * (1 - slippage), False) or raw
+                    exec_price = utils.adjust_to_tick(raw * (1 - slippage), False, is_etf=_is_etf_code(code)) or raw
                     mfe = (hwm - pos["avg"]) / pos["avg"] * 100
                     if mfe >= ts_act_eff:
                         pos["ts_armed_ever"] = True
@@ -1257,7 +1257,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                       and loss_rate <= max(tp - 3.0, 0.5)):
                     sw_reason = "수익보존"
                 if sw_reason:
-                    sell_price = utils.adjust_to_tick(price * (1 - slippage), False) or price
+                    sell_price = utils.adjust_to_tick(price * (1 - slippage), False, is_etf=_is_etf_code(code)) or price
                     _do_sell(code, pos, day, sell_price, sw_reason, holding_days,
                              max_profit, is_bep, ratio=sw_ratio)
                     if sw_ratio < 1.0:
@@ -1313,7 +1313,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                     # 오늘은 팔지 않고 예약만 건다 — 하룻밤 갭을 그대로 맞는다.
                     pos["exit_pending"] = (reason, max_profit, is_bep)
                     continue
-                sell_price = utils.adjust_to_tick(price * (1 - slippage), False) or price
+                sell_price = utils.adjust_to_tick(price * (1 - slippage), False, is_etf=_is_etf_code(code)) or price
                 _do_sell(code, pos, day, sell_price, reason, holding_days, max_profit, is_bep)
 
         # ---------- 히트(총 오픈 리스크) 예산 ----------
@@ -1585,7 +1585,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                             if _stop is not None:
                                 _ref = pos["avg"] if heat_basis == "cost" else price
                                 heat_budget += pos["qty"] * max(0.0, _ref - _stop)
-                    sell_price = utils.adjust_to_tick(price * (1 - slippage), False) or price
+                    sell_price = utils.adjust_to_tick(price * (1 - slippage), False, is_etf=_is_etf_code(weakest)) or price
                     _sl, _atr_ap, _bep = _effective_sl(pos)
                     _do_sell(weakest, pos, day, sell_price, "교체",
                              (parsed[day] - pos["buy_dt"]).days,
@@ -1634,7 +1634,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             """후보 1건 집행. 종가 경로와 분봉 경로가 같은 사이징·회계를 쓰게 모은다."""
             nonlocal cash, max_buy_weight, max_buy_risk, risk_cap_breaches
             nonlocal skipped_qty0, oversized_buys, heat_budget, heat_capped_buys
-            buy_price = utils.adjust_to_tick(price_src * (1 + slippage), False) or price_src
+            buy_price = utils.adjust_to_tick(price_src * (1 + slippage), False, is_etf=_is_etf_code(code)) or price_src
             sl_rate = default_sl
             if use_atr:
                 sl_rate = (sl_rate_fn(row, buy_price, atr_mult) if sl_rate_fn is not None

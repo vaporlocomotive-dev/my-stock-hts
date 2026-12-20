@@ -74,6 +74,8 @@ CORE_TESTS = (
     "tests/test_telegram_notify_security.py",
     "tests/test_webchart_ci_and_audit_security.py",
     "tests/test_webchart_reorder_delete.py",
+    # 회귀 가드 (계좌 마스킹·국내 ETF 세제/호가 파리티·buy_price<=0 prev_row)
+    "tests/test_round6_bugfixes.py",
 )
 
 

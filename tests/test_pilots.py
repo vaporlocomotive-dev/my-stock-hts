@@ -221,6 +221,7 @@ def test_kr_pilot_causal_buy_stop_and_idempotency():
             "open": crash_px, "high": crash_px, "low": crash_px, "close": crash_px,
             "volume": 5000.0, "day": last_day.isoformat(), "hhmm": 1000,
             "bar_end": (next_idx + pd.Timedelta(minutes=30)).isoformat(),
+            "open_min": 540, "cont_end_min": 900,
         }
         now_sell = datetime(last_day.year, last_day.month, last_day.day, 10, 31, tzinfo=KST).astimezone(timezone.utc)
         q_sell = {"symbol": "122630", "currency": "KRW", "lastPrice": f"{crash_px:.0f}", "timestamp": now_sell.isoformat()}

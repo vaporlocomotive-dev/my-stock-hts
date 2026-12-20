@@ -59,11 +59,12 @@ yfinance>=0.2.40
 #  [2026-10-05] beautifulsoup4 제거 — 앱 코드 어디서도 import 하지 않았다(테마·뉴스는 네이버 JSON 과
 #   구글 뉴스 RSS 를 ElementTree 로 읽는다). 유일한 사용처였던 tools/check_kospi200.py(미참조·네이버
 #   HTML 스크래핑)도 함께 지웠다.
-# tradingview-screener: 해외 종목 스크리닝·시세 보강.
-tradingview-screener>=2.5
-# tvdatafeed: 토스 모드 국내지수(코스피200·코스닥150)와 60분봉, 미국채 4개 테너.
-#  PyPI 미배포 → git 설치가 유일한 경로다(run.sh 가 이 줄을 그대로 pip 에 넘긴다).
-tvdatafeed @ git+https://github.com/rongardF/tvdatafeed.git
+# [선택/배포 중단 · 2026-11-30] 아래 두 TradingView 비공식 패키지는 2026-11-30 부로
+#  PyPI/GitHub 에서 제거(HTTP 404)되어 기본 설치 목록에서 제외한다 — 신규 설치·CI 가
+#  여기서 막히는 것을 방지하며, 기존 환경에 설치된 경우에는 선택 폴백/스크리너로 계속 동작한다.
+#  모든 런타임 import 는 미설치 시 안전 폴백하도록 감싸져 있다.
+# tradingview-screener>=2.5
+# tvdatafeed @ git+https://github.com/rongardF/tvdatafeed.git
 
 # --- 휴장일·시간 -----------------------------------------------------------
 # holidays: 거래소(MIC) 휴장 달력(financial_holidays: XNYS·XCME·XETR·XJPX·XTAI·XHKG·XSHG)을

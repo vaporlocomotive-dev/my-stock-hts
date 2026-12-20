@@ -58,6 +58,13 @@ def test_bearer_token_is_masked():
     assert "Bearer ***MASKED***" in out
 
 
+def test_telegram_bot_token_in_url_is_masked():
+    line = "[Telegram] Polling Error: ReadTimeout https://api.telegram.org/bot123456789:AAHsecret_Token-99/getUpdates"
+    out = config.mask_sensitive(line)
+    assert "123456789:AAHsecret_Token-99" not in out
+    assert "/bot***MASKED***/getUpdates" in out
+
+
 @pytest.mark.parametrize("key", ["appkey", "appsecret", "app_key", "app_secret",
                                  "api_key", "secret", "token"])
 def test_credential_query_params_are_masked(key):
@@ -123,7 +130,7 @@ def test_hint_precheck_matches_every_pattern():
     samples = [
         "?crtfc_key=AAA", "?appkey=AAA", "?appsecret=AAA", "?app_key=AAA",
         "?app_secret=AAA", "?api_key=AAA", "?secret=AAA", "?token=AAA",
-        "Bearer AAA", "CANO=12345678", '"CANO": "12345678"',
+        "Bearer AAA", "/bot123456:AAH_secret/getUpdates", "CANO=12345678", '"CANO": "12345678"',
     ]
     for s in samples:
         assert config.mask_sensitive(s) != s, f"사전 검사에서 걸러져 마스킹되지 않았다: {s}"

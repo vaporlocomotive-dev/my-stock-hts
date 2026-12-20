@@ -360,7 +360,18 @@ class TraderLifecycleMixin:
             f"⛔ [기동 실패] 자동매매를 시작하지 못했습니다.\n사유: {reason}\n\n"
             f"손절·트레일링 감시가 돌지 않습니다. 원인을 확인한 뒤 다시 시작해 주세요(/start).")
 
+    def _lifecycle_guard(self):
+        lock = getattr(self, '_lifecycle_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lifecycle_lock = lock
+        return lock
+
     def start(self, interactive=True):
+        with self._lifecycle_guard():
+            return self._start_unlocked(interactive=interactive)
+
+    def _start_unlocked(self, interactive=True):
         if self.is_running:
             if interactive:
                 console.print("\n[yellow]이미 자동매매가 실행 중입니다.[/yellow]")
@@ -373,7 +384,7 @@ class TraderLifecycleMixin:
         if getattr(self, 'buy_halted', False):
             self.resume_buys(reason="시스템 재시작")
 
-        if config.session.is_toss:
+        if config.session.is_toss and not config.session.is_paper:
             # [추가] 토스: 단일 계좌 + 토스 API 사용. 별도 KIS AUTO 계좌가 필요 없다.
             if not config.session.toss_app_key or not config.session.toss_app_secret or not config.session.cano:
                 if api._is_screen_output_allowed():
@@ -400,9 +411,10 @@ class TraderLifecycleMixin:
                     console.print("[bold cyan][시스템 명령] 토스증권 자동매매를 시작합니다(수동 주문과 같은 계좌).[/bold cyan]")
         elif config.session.is_paper:
             if interactive:
-                virt_acc_str = os.environ.get("VIRT_ACC_NUM", "")
+                virt_acc_str = "" if config.session.is_toss else os.environ.get("VIRT_ACC_NUM", "")
                 display_acc = virt_acc_str.replace("PAPER-", "") if virt_acc_str.startswith("PAPER-") else virt_acc_str
-                console.print(f"\n운용 계좌: [bold yellow]PAPER | {display_acc}[/bold yellow]")
+                label = f"PAPER | {display_acc}" if display_acc else "PAPER"
+                console.print(f"\n운용 계좌: [bold yellow]{label}[/bold yellow]")
                 utils.print_breadcrumb()
                 if Prompt.ask("위 계좌로 매매가 수행됩니다. 진행하시겠습니까?", choices=["y", "n"], default="n") != "y":
                     console.print("[yellow]시작을 취소했습니다.[/yellow]")
@@ -613,217 +625,221 @@ class TraderLifecycleMixin:
                 self.log(f"시스템 시작 자산: {self.initial_asset:,}원{saved_msg}")
 
     def stop(self, use_status=True):
-        if not self.is_running:
-            if use_status:
-                console.print("\n[yellow]실행 중인 자동매매가 없습니다.[/yellow]")
-            return
-            
-        def _stop_logic():
-            self.is_running = False
-            _pkg().ConclusionMonitor().stop() # [추가] 체결 감시 모니터 종료
-            if self.thread and self.thread is not threading.current_thread():
-                self.thread.join(timeout=15) # [수정] 타임아웃 연장 (종목 분석 등 백그라운드 스레드 정상 종료 대기)
-            # 루프가 멈춘 뒤에 잠금을 푼다 — 먼저 풀면 정지 중에 다른 인스턴스가 끼어든다.
-            self._release_instance_lock()
+        with self._lifecycle_guard():
+            if not self.is_running:
+                if use_status:
+                    console.print("\n[yellow]실행 중인 자동매매가 없습니다.[/yellow]")
+                return
 
-        if use_status:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                console=console,
-                transient=True
-            ) as progress:
-                progress.add_task("[cyan]시스템 중단 요청 처리 중...[/cyan]", total=None)
+            def _stop_logic():
+                self.is_running = False
+                _pkg().ConclusionMonitor().stop() # [추가] 체결 감시 모니터 종료
+                if self.thread and self.thread is not threading.current_thread():
+                    self.thread.join(timeout=15) # [수정] 타임아웃 연장 (종목 분석 등 백그라운드 스레드 정상 종료 대기)
+                # 루프가 실제로 멈춘 경우에만 잠금을 푼다 — 살아 있는데 풀면 다른 인스턴스가 겹친다.
+                if self.thread and self.thread.is_alive() and self.thread is not threading.current_thread():
+                    logger.error("[AutoTrade] 주 루프 스레드가 종료되지 않아 인스턴스 잠금을 유지합니다.")
+                else:
+                    self._release_instance_lock()
+
+            if use_status:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    console=console,
+                    transient=True
+                ) as progress:
+                    progress.add_task("[cyan]시스템 중단 요청 처리 중...[/cyan]", total=None)
+                    _stop_logic()
+            else:
                 _stop_logic()
-        else:
-            _stop_logic()
 
-        if self.thread and self.thread.is_alive() and self.thread is not threading.current_thread():
+            if self.thread and self.thread.is_alive() and self.thread is not threading.current_thread():
+                if use_status:
+                    console.print("\n[bold red]경고: 시스템 트레이딩 스레드가 응답하지 않습니다. (DB/API 작업 지연)[/bold red]")
+                    console.print("[dim]강제로 중단 절차를 진행합니다. 일부 데이터가 누락될 수 있습니다.[/dim]")
+
             if use_status:
-                console.print("\n[bold red]경고: 시스템 트레이딩 스레드가 응답하지 않습니다. (DB/API 작업 지연)[/bold red]")
-                console.print("[dim]강제로 중단 절차를 진행합니다. 일부 데이터가 누락될 수 있습니다.[/dim]")
+                console.print("\n[red]자동매매 시스템이 중단되었습니다.[/red]")
+                # 정상 정지 완료는 ERROR가 아님 → 진단(TRACE/DEBUG)에서만 중립 색으로 표기
+                if config.SCREEN_DEBUG_LEVEL in ["TRACE", "DEBUG"]:
+                    console.print("[dim]시스템 트레이딩 정지 완료[/dim]")
 
-        if use_status:
-            console.print("\n[red]자동매매 시스템이 중단되었습니다.[/red]")
-            # 정상 정지 완료는 ERROR가 아님 → 진단(TRACE/DEBUG)에서만 중립 색으로 표기
-            if config.SCREEN_DEBUG_LEVEL in ["TRACE", "DEBUG"]:
-                console.print("[dim]시스템 트레이딩 정지 완료[/dim]")
-            
-        self.log("시스템 중단")
-        
-        # [수정] 텔레그램 전송 시 AUTO 계좌 정보가 포함되도록 컨텍스트 설정
-        msg = f"⚪️ [시스템 종료] 자동매매가 종료되었습니다.\n시작 자산: {self.initial_asset:,}원"
-        
-        # [수정] 스레드가 종료된 경우에만 자산 및 보유 종목 조회 (락 충돌 방지)
-        if not self.thread or not self.thread.is_alive():
-            # [추가] 종료 시 최종 자산 현황 요약 전송
-            deposit = 0
-            stock_eval = 0
-            final_asset = 0
-            is_data_valid = False # [추가] 데이터 유효성 플래그
+            self.log("시스템 중단")
+
+            # [수정] 텔레그램 전송 시 AUTO 계좌 정보가 포함되도록 컨텍스트 설정
+            msg = f"⚪️ [시스템 종료] 자동매매가 종료되었습니다.\n시작 자산: {self.initial_asset:,}원"
+
+            # [수정] 스레드가 종료된 경우에만 자산 및 보유 종목 조회 (락 충돌 방지)
+            if not self.thread or not self.thread.is_alive():
+                # [추가] 종료 시 최종 자산 현황 요약 전송
+                deposit = 0
+                stock_eval = 0
+                final_asset = 0
+                is_data_valid = False # [추가] 데이터 유효성 플래그
+
+                target_cano = config.session.auto_cano
+                with utils.AccountContext(target_cano):
+                    try:
+                        # 1. 예수금 조회
+                        acnt = config.session.auto_acnt_prdt_cd
+                        res = api.get_deposit_balance(target_cano, acnt)
+                        if res:
+                            # [수정] 자산 계산 시 D+2 예수금(가수도금) 사용 (매도 대금 포함) - start()와 통일
+                            # [Fix] 주문가능금액(d2_deposit)이 아닌 실제 D+2 가수도금(d2_real)을 사용하여 50원 오차 등 왜곡 방지
+                            d2_val = res.get('d2_real', 0)
+                            if d2_val == 0:
+                                d2_val = res.get('d2_deposit', 0)
+                            deposit = d2_val + res.get('foreign_deposit', 0)
+                            is_data_valid = True
+                        else:
+                            deposit = 0
+
+                        # 2. 잔고 및 평가금 조회
+                        holdings, summary = api.get_domestic_balance(target_cano, acnt)
+
+                        tot_profit = 0
+                        tot_pchs = 0
+                        unmanaged_count = 0     # 정지로 감시가 끊기는 포지션 수
+
+                        if holdings:
+                            valid_holdings = [h for h in holdings if api.safe_int(h.get('hldg_qty')) > 0]
+                            unmanaged_count = len(valid_holdings)
+                            stock_eval = sum(api.safe_int(h.get('evlu_amt')) for h in valid_holdings)
+                            tot_profit = sum(api.safe_int(h.get('evlu_pfls_amt')) for h in valid_holdings)
+                            tot_pchs = sum(int(api.safe_int(h.get('hldg_qty')) * api.safe_float(h.get('pchs_avg_pric'), default=0.0)) for h in valid_holdings)
+                        elif summary and len(summary) > 0:
+                            stock_eval = api.safe_int(summary[0].get('scts_evlu_amt', 0))
+                            tot_profit = api.safe_int(summary[0].get('evlu_pfls_smtl_amt', 0))
+                            tot_pchs = api.safe_int(summary[0].get('pchs_amt_smtl', 0))
+
+                        if is_data_valid:
+                            final_asset = deposit + stock_eval
+                            # 기준선은 입출금 보정을 담아 float 로 온다. 금액 표시는 원 단위이므로
+                            #  여기서 정수로 되돌린다 — 안 그러면 '+100,000.0원'이 나간다.
+                            _base = self.daily_pnl_base()
+                            profit = int(round(final_asset - _base))
+                            profit_rate = 0.0 if _base <= 0 else (profit / _base) * 100
+                            stock_rate = (tot_profit / tot_pchs * 100) if tot_pchs > 0 else 0.0
+
+                            msg += f"\n최종 예수금: {deposit:,}원"
+                            msg += f"\n증권 평가 자산: {stock_eval:,}원"
+                            msg += f"\n증권 평가 손익: {tot_profit:+,}원 ({stock_rate:+.2f}%)"
+                            msg += f"\n금일 최종 손익: {profit:+,}원 ({profit_rate:+.2f}%)"
+                        else:
+                            msg += "\n(⚠️ 종료 시 자산 정보 조회 실패 - 서버 응답 없음)"
+
+                        # [안전장치] 정지는 매도 감시 루프까지 함께 끈다. 이 코드베이스는 같은
+                        #  이유로 일일 손실 한도 초과와 Kill Switch를 '정지'에서 '방어 모드'로
+                        #  바꿨다(engine.check_loss_limit 주석: "정지는 포지션을 청산하지 않고
+                        #  매도 감시 루프까지 함께 끄기 때문에 무방비 상태가 된다").
+                        #  명시적 정지까지 막을 일은 아니다 — 다만 무엇을 껐는지는 알려야 한다.
+                        #  종전 종료 알림은 자산만 보고하고 이 사실을 말하지 않았다.
+                        #  종목 목록은 붙이지 않는다 — 같은 알림 아래에 '최종 보유 종목 현황'이
+                        #  수익률까지 담아 그대로 이어지므로 두 번 나열하는 셈이었다.
+                        if unmanaged_count:
+                            msg += (f"\n\n⛔ 보유 {unmanaged_count}종목의 "
+                                    f"손절·트레일링 감시가 함께 멈춥니다.")
+
+                        # [추가] 금일 매매 요약 집계
+                        buy_cnt = 0
+                        sell_cnt = 0
+                        best_stock = None
+                        worst_stock = None
+                        max_p = 0
+                        min_p = 0
+                        try:
+                            today_str = datetime.now().strftime("%Y-%m-%d")
+                            target_account = (f"{config.session.auto_cano}-{config.session.auto_acnt_prdt_cd}" if config.session.auto_cano else None)
+                            today_trades = db_manager.db.get_trades(start_date=today_str, end_date=today_str, is_sim=False, account=target_account)
+
+                            today_trades_parsed = []
+                            for r in reversed(today_trades):
+                                simple_type = "buy" if "매수" in r['type'] or "buy" in r['type'].lower() else "sell"
+                                parsed_r = dict(r)
+                                parsed_r['type'] = simple_type
+                                today_trades_parsed.append(parsed_r)
+
+                            today_trades_refined = self._refine_trade_records(today_trades_parsed)
+                            # [추가] 체결된 내역만 당일 매매 요약에 포함
+                            today_trades_refined = [r for r in today_trades_refined if "체결" in r.get('order_status', '')]
+
+                            buy_cnt = len([x for x in today_trades_refined if x['type'] == 'buy'])
+                            sell_cnt = len([x for x in today_trades_refined if x['type'] == 'sell'])
+
+                            stock_profits = {}
+                            for t in today_trades_refined:
+                                if t['type'] == 'sell':
+                                    code = t.get('code', 'unknown')
+                                    name = t.get('name', 'Unknown')
+                                    p_amt = int(float(t.get('profit_amt') or 0))
+                                    if code not in stock_profits:
+                                        stock_profits[code] = {'name': name, 'profit': 0}
+                                    stock_profits[code]['profit'] += p_amt
+
+                            for code, info in stock_profits.items():
+                                if info['profit'] > max_p:
+                                    best_stock = info
+                                    max_p = info['profit']
+                                if info['profit'] < min_p:
+                                    worst_stock = info
+                                    min_p = info['profit']
+                        except Exception as e:
+                            self.log(f"종료 시 매매 요약 조회 실패: {e}")
+
+                        msg += f"\n오늘 매매 요약: 매수 {buy_cnt}건 / 매도 {sell_cnt}건"
+                        if best_stock:
+                            msg += f"\n최고 수익: {best_stock['name']} (+{max_p:,}원)"
+                        if worst_stock:
+                            msg += f"\n최대 손실: {worst_stock['name']} ({min_p:,}원)"
+
+                        # [수정] 보유수량 0 초과인 종목만 필터링
+                        valid_holdings = [h for h in holdings if api.safe_int(h.get('hldg_qty')) > 0] if holdings else []
+
+                        if valid_holdings:
+                            from modules import account
+                            analysis_results = account.run_holding_analysis(valid_holdings, [], _pkg().get_restricted_stocks(*_get_trade_account()),
+                                                               account=trade_account_key())
+                            msg += "\n\n" + _pkg().format_holdings_block(valid_holdings, title="최종 보유 종목 현황", analysis_results=analysis_results)
+                        else:
+                            msg += "\n\n📋 [최종 보유 종목] 없음"
+                            if not is_data_valid:
+                                msg += " (조회 실패 가능성 있음)"
+                    except Exception as e:
+                        self.log(f"종료 시 자산/잔고 조회 실패: {e}")
+                        msg += "\n(자산 조회 실패)"
+            else:
+                msg += "\n(시스템 응답 지연으로 최종 자산 정보 생략)"
+                self.log("스레드 종료 지연으로 최종 자산/잔고 조회 생략")
+
+            # [운영 안전] 미체결 주문은 시스템을 꺼도 거래소에 살아 있다. 정지 뒤에 체결되면
+            #  손절·트레일링 감시가 전혀 없는 포지션이 된다. 위 '최종 보유 종목'은 정지 시점의
+            #  잔고라 그 주문을 보여주지 못하고 "보유 없음"으로 끝나므로, 운용자는 무감시
+            #  포지션이 생겼다는 것을 알 방법이 없다. 정지 시점에 명시적으로 알린다.
+            try:
+                pending = []
+                om = getattr(self, 'order_manager', None)
+                if om is not None:
+                    with om._lock:
+                        for _code, _orders in (om.pending_orders or {}).items():
+                            if _orders:
+                                pending.append((_code, len(_orders)))
+                if pending:
+                    total = sum(n for _, n in pending)
+                    detail = ", ".join(f"{c}({n}건)" for c, n in pending)
+                    msg += (f"\n\n⚠️ [미체결 주문 {total}건 잔존] {detail}\n"
+                            f"시스템을 꺼도 거래소의 주문은 살아 있습니다. 정지 후 체결되면 "
+                            f"손절·트레일링 감시가 없는 포지션이 됩니다 — 증권사 앱에서 "
+                            f"취소하거나 시스템을 다시 켜 주십시오.")
+            except Exception as e:
+                self.log(f"종료 시 미체결 주문 확인 실패: {e}")
 
             target_cano = config.session.auto_cano
             with utils.AccountContext(target_cano):
-                try:
-                    # 1. 예수금 조회
-                    acnt = config.session.auto_acnt_prdt_cd
-                    res = api.get_deposit_balance(target_cano, acnt)
-                    if res:
-                        # [수정] 자산 계산 시 D+2 예수금(가수도금) 사용 (매도 대금 포함) - start()와 통일
-                        # [Fix] 주문가능금액(d2_deposit)이 아닌 실제 D+2 가수도금(d2_real)을 사용하여 50원 오차 등 왜곡 방지
-                        d2_val = res.get('d2_real', 0)
-                        if d2_val == 0:
-                            d2_val = res.get('d2_deposit', 0)
-                        deposit = d2_val + res.get('foreign_deposit', 0)
-                        is_data_valid = True
-                    else:
-                        deposit = 0
+                from modules.telegram_bot import TelegramCommander
+                reply_markup = TelegramCommander()._get_default_keyboard()
+                api.send_telegram_message(msg, reply_markup=reply_markup)
 
-                    # 2. 잔고 및 평가금 조회
-                    holdings, summary = api.get_domestic_balance(target_cano, acnt)
-                    
-                    tot_profit = 0
-                    tot_pchs = 0
-                    unmanaged_count = 0     # 정지로 감시가 끊기는 포지션 수
-
-                    if holdings:
-                        valid_holdings = [h for h in holdings if api.safe_int(h.get('hldg_qty')) > 0]
-                        unmanaged_count = len(valid_holdings)
-                        stock_eval = sum(api.safe_int(h.get('evlu_amt')) for h in valid_holdings)
-                        tot_profit = sum(api.safe_int(h.get('evlu_pfls_amt')) for h in valid_holdings)
-                        tot_pchs = sum(int(api.safe_int(h.get('hldg_qty')) * api.safe_float(h.get('pchs_avg_pric'), default=0.0)) for h in valid_holdings)
-                    elif summary and len(summary) > 0:
-                        stock_eval = api.safe_int(summary[0].get('scts_evlu_amt', 0))
-                        tot_profit = api.safe_int(summary[0].get('evlu_pfls_smtl_amt', 0))
-                        tot_pchs = api.safe_int(summary[0].get('pchs_amt_smtl', 0))
-
-                    if is_data_valid:
-                        final_asset = deposit + stock_eval
-                        # 기준선은 입출금 보정을 담아 float 로 온다. 금액 표시는 원 단위이므로
-                        #  여기서 정수로 되돌린다 — 안 그러면 '+100,000.0원'이 나간다.
-                        _base = self.daily_pnl_base()
-                        profit = int(round(final_asset - _base))
-                        profit_rate = 0.0 if _base <= 0 else (profit / _base) * 100
-                        stock_rate = (tot_profit / tot_pchs * 100) if tot_pchs > 0 else 0.0
-
-                        msg += f"\n최종 예수금: {deposit:,}원"
-                        msg += f"\n증권 평가 자산: {stock_eval:,}원"
-                        msg += f"\n증권 평가 손익: {tot_profit:+,}원 ({stock_rate:+.2f}%)"
-                        msg += f"\n금일 최종 손익: {profit:+,}원 ({profit_rate:+.2f}%)"
-                    else:
-                        msg += "\n(⚠️ 종료 시 자산 정보 조회 실패 - 서버 응답 없음)"
-
-                    # [안전장치] 정지는 매도 감시 루프까지 함께 끈다. 이 코드베이스는 같은
-                    #  이유로 일일 손실 한도 초과와 Kill Switch를 '정지'에서 '방어 모드'로
-                    #  바꿨다(engine.check_loss_limit 주석: "정지는 포지션을 청산하지 않고
-                    #  매도 감시 루프까지 함께 끄기 때문에 무방비 상태가 된다").
-                    #  명시적 정지까지 막을 일은 아니다 — 다만 무엇을 껐는지는 알려야 한다.
-                    #  종전 종료 알림은 자산만 보고하고 이 사실을 말하지 않았다.
-                    #  종목 목록은 붙이지 않는다 — 같은 알림 아래에 '최종 보유 종목 현황'이
-                    #  수익률까지 담아 그대로 이어지므로 두 번 나열하는 셈이었다.
-                    if unmanaged_count:
-                        msg += (f"\n\n⛔ 보유 {unmanaged_count}종목의 "
-                                f"손절·트레일링 감시가 함께 멈춥니다.")
-
-                    # [추가] 금일 매매 요약 집계
-                    buy_cnt = 0
-                    sell_cnt = 0
-                    best_stock = None
-                    worst_stock = None
-                    max_p = 0
-                    min_p = 0
-                    try:
-                        today_str = datetime.now().strftime("%Y-%m-%d")
-                        target_account = (f"{config.session.auto_cano}-{config.session.auto_acnt_prdt_cd}" if config.session.auto_cano else None)
-                        today_trades = db_manager.db.get_trades(start_date=today_str, end_date=today_str, is_sim=False, account=target_account)
-                        
-                        today_trades_parsed = []
-                        for r in reversed(today_trades):
-                            simple_type = "buy" if "매수" in r['type'] or "buy" in r['type'].lower() else "sell"
-                            parsed_r = dict(r)
-                            parsed_r['type'] = simple_type
-                            today_trades_parsed.append(parsed_r)
-                            
-                        today_trades_refined = self._refine_trade_records(today_trades_parsed)
-                        # [추가] 체결된 내역만 당일 매매 요약에 포함
-                        today_trades_refined = [r for r in today_trades_refined if "체결" in r.get('order_status', '')]
-                        
-                        buy_cnt = len([x for x in today_trades_refined if x['type'] == 'buy'])
-                        sell_cnt = len([x for x in today_trades_refined if x['type'] == 'sell'])
-                        
-                        stock_profits = {}
-                        for t in today_trades_refined:
-                            if t['type'] == 'sell':
-                                code = t.get('code', 'unknown')
-                                name = t.get('name', 'Unknown')
-                                p_amt = int(float(t.get('profit_amt') or 0))
-                                if code not in stock_profits:
-                                    stock_profits[code] = {'name': name, 'profit': 0}
-                                stock_profits[code]['profit'] += p_amt
-                                
-                        for code, info in stock_profits.items():
-                            if info['profit'] > max_p:
-                                best_stock = info
-                                max_p = info['profit']
-                            if info['profit'] < min_p:
-                                worst_stock = info
-                                min_p = info['profit']
-                    except Exception as e:
-                        self.log(f"종료 시 매매 요약 조회 실패: {e}")
-                        
-                    msg += f"\n오늘 매매 요약: 매수 {buy_cnt}건 / 매도 {sell_cnt}건"
-                    if best_stock:
-                        msg += f"\n최고 수익: {best_stock['name']} (+{max_p:,}원)"
-                    if worst_stock:
-                        msg += f"\n최대 손실: {worst_stock['name']} ({min_p:,}원)"
-
-                    # [수정] 보유수량 0 초과인 종목만 필터링
-                    valid_holdings = [h for h in holdings if api.safe_int(h.get('hldg_qty')) > 0] if holdings else []
-
-                    if valid_holdings:
-                        from modules import account
-                        analysis_results = account.run_holding_analysis(valid_holdings, [], _pkg().get_restricted_stocks(*_get_trade_account()),
-                                                           account=trade_account_key())
-                        msg += "\n\n" + _pkg().format_holdings_block(valid_holdings, title="최종 보유 종목 현황", analysis_results=analysis_results)
-                    else:
-                        msg += "\n\n📋 [최종 보유 종목] 없음"
-                        if not is_data_valid:
-                            msg += " (조회 실패 가능성 있음)"
-                except Exception as e:
-                    self.log(f"종료 시 자산/잔고 조회 실패: {e}")
-                    msg += "\n(자산 조회 실패)"
-        else:
-            msg += "\n(시스템 응답 지연으로 최종 자산 정보 생략)"
-            self.log("스레드 종료 지연으로 최종 자산/잔고 조회 생략")
-
-        # [운영 안전] 미체결 주문은 시스템을 꺼도 거래소에 살아 있다. 정지 뒤에 체결되면
-        #  손절·트레일링 감시가 전혀 없는 포지션이 된다. 위 '최종 보유 종목'은 정지 시점의
-        #  잔고라 그 주문을 보여주지 못하고 "보유 없음"으로 끝나므로, 운용자는 무감시
-        #  포지션이 생겼다는 것을 알 방법이 없다. 정지 시점에 명시적으로 알린다.
-        try:
-            pending = []
-            om = getattr(self, 'order_manager', None)
-            if om is not None:
-                with om._lock:
-                    for _code, _orders in (om.pending_orders or {}).items():
-                        if _orders:
-                            pending.append((_code, len(_orders)))
-            if pending:
-                total = sum(n for _, n in pending)
-                detail = ", ".join(f"{c}({n}건)" for c, n in pending)
-                msg += (f"\n\n⚠️ [미체결 주문 {total}건 잔존] {detail}\n"
-                        f"시스템을 꺼도 거래소의 주문은 살아 있습니다. 정지 후 체결되면 "
-                        f"손절·트레일링 감시가 없는 포지션이 됩니다 — 증권사 앱에서 "
-                        f"취소하거나 시스템을 다시 켜 주십시오.")
-        except Exception as e:
-            self.log(f"종료 시 미체결 주문 확인 실패: {e}")
-
-        target_cano = config.session.auto_cano
-        with utils.AccountContext(target_cano):
-            from modules.telegram_bot import TelegramCommander
-            reply_markup = TelegramCommander()._get_default_keyboard()
-            api.send_telegram_message(msg, reply_markup=reply_markup)
-        
-        # [추가] 로거 연결 해제 (메시지 전송 후 해제)
-        context.SYSTEM_LOGGER = None
+            # [추가] 로거 연결 해제 (메시지 전송 후 해제)
+            context.SYSTEM_LOGGER = None

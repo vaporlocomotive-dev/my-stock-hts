@@ -261,14 +261,15 @@ def preflight_check():
         transient=True
     ) as progress:
         progress.add_task("[cyan]  - API 토큰 발급 테스트 중...[/cyan]", total=None)
+        paper_mode = getattr(config.session, 'is_paper', False)
         if config.session.is_toss:
-            token = toss_api.get_access_token(force_refresh=True)
+            token = toss_api.get_access_token(force_refresh=not paper_mode)
         else:
             token = api.get_real_access_token(force_refresh=True)
         if token:
             token_ok = True
             # [추가] 토스: 토큰 발급 후 accountSeq 해석(계좌 매칭)
-            if config.session.is_toss:
+            if config.session.is_toss and not paper_mode:
                 seq = toss_api.resolve_account_seq(force=True)
                 if seq is None:
                     token_ok = False
@@ -276,7 +277,7 @@ def preflight_check():
 
     if token_ok:
         config.console.print("  - 성공: API 토큰 발급 테스트 완료.")
-        if config.session.is_toss and config.session.toss_account_seq is not None:
+        if config.session.is_toss and not paper_mode and config.session.toss_account_seq is not None:
             config.console.print(f"  - 성공: 토스 계좌 확인 (seq={config.session.toss_account_seq}).")
     else:
         config.console.print("  - [bold red]실패[/]: API 토큰 발급에 실패했습니다. (서버 점검 또는 Key 오류)")
@@ -1177,9 +1178,17 @@ def _describe_process(pid):
     if not pid:
         return ""
     try:
+        import os
         import subprocess
-        out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=,command="],
-                             capture_output=True, text=True, timeout=3)
+        if os.name == "nt":
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {int(pid)}\"; "
+                 "if ($p) { \"$($p.CreationDate) $($p.CommandLine)\" }"],
+                capture_output=True, text=True, timeout=5)
+        else:
+            out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=,command="],
+                                 capture_output=True, text=True, timeout=3)
         line = " ".join(out.stdout.split())
         return line[:200]
     except Exception:

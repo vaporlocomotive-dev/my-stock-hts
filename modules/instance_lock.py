@@ -23,8 +23,16 @@ logger = logging.getLogger(__name__)
 
 try:
     import fcntl
-except ImportError:      # Windows — 배포 대상(라즈베리파이·macOS)이 아니다
+except ImportError:      # Windows
     fcntl = None
+try:
+    import msvcrt
+except ImportError:      # POSIX
+    msvcrt = None
+
+# Windows msvcrt.locking 은 잠긴 바이트 읽기를 거부하므로(ERROR_LOCK_VIOLATION),
+#  진단 문자열(0..4095) 바깥의 1바이트를 잠가 선점자 정보 읽기와 배타 잠금을 함께 유지한다.
+_WIN_LOCK_OFFSET = 4096
 
 
 def _lock_dir():
@@ -62,26 +70,50 @@ class InstanceLock:
 
     def acquire(self):
         """잠금 획득 성공 여부. 실패 시 self.holder 에 선점자 정보가 담긴다."""
-        if fcntl is None:
-            logger.warning("[InstanceLock] 이 플랫폼은 flock 미지원 — 중복 실행 검사를 건너뜁니다.")
+        if fcntl is None and msvcrt is None:
+            logger.warning("[InstanceLock] 이 플랫폼은 파일 잠금 미지원 — 중복 실행 검사를 건너뜁니다.")
             return True
         if self._fd is not None:
             return True         # 같은 프로세스가 이미 쥐고 있다
 
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except (OSError, IOError):
             # 선점자가 있다. 파일 내용으로 누구인지 알려 준다(잠금은 이미 상대가 쥐었다).
             try:
-                self.holder = os.read(fd, 256).decode('utf-8', 'replace').strip()
+                os.lseek(fd, 0, os.SEEK_SET)
+                raw = os.read(fd, 256)
+                self.holder = raw.split(b"\x00", 1)[0].decode('utf-8', 'replace').strip()
             except Exception:
                 self.holder = ""
             os.close(fd)
             return False
 
-        os.ftruncate(fd, 0)
-        os.write(fd, f"pid={os.getpid()} {self.label}={self.account_key}{self._extra_info()}".encode('utf-8'))
+        info = f"pid={os.getpid()} {self.label}={self.account_key}{self._extra_info()}".encode('utf-8')
+        try:
+            if fcntl is not None:
+                os.ftruncate(fd, 0)
+                os.write(fd, info)
+            else:
+                # Windows: 잠긴 오프셋(_WIN_LOCK_OFFSET) 앞쪽만 덮어써 잠금 영역을 보존한다.
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, info[:_WIN_LOCK_OFFSET].ljust(_WIN_LOCK_OFFSET, b"\x00"))
+        except OSError:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            os.close(fd)
+            raise
         try:
             os.fsync(fd)
         except OSError:
@@ -94,7 +126,11 @@ class InstanceLock:
             return
         fd, self._fd = self._fd, None
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         except Exception:
             pass
         finally:
@@ -165,6 +201,9 @@ def guard_appkey(app_key, label="수동"):
     global APPKEY_DUPLICATE, APPKEY_HOLDER, APPKEY_DUP_LABEL, _APPKEY_LOCKS
 
     if not app_key:
+        return True
+    fp = _appkey_fingerprint(app_key)
+    if any(getattr(lk, 'account_key', None) == fp for lk in _APPKEY_LOCKS):
         return True
     try:
         lock = AppKeyLock(app_key)

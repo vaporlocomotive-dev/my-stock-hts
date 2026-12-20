@@ -179,7 +179,9 @@ def test_backup_produces_a_readable_copy_and_rotates(tmp_path):
         db_manager.db.db_path = str(src)
         dest = db_manager.db.backup(keep=3)
         assert dest and os.path.exists(dest), "백업 파일이 생기지 않았다"
-        rows = sqlite3.connect(dest).execute("SELECT a FROM trades").fetchall()
+        from contextlib import closing
+        with closing(sqlite3.connect(dest)) as bconn:
+            rows = bconn.execute("SELECT a FROM trades").fetchall()
         assert rows == [(1,)], "백업본이 원본 내용을 담고 있지 않다"
 
         bdir = os.path.dirname(dest)

@@ -255,7 +255,10 @@ class _FakeTv:
 
 
 def _run_tv(tv, code="NASA"):
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv), \
+    from types import SimpleNamespace
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv), \
          patch('modules.analysis.time.sleep'):
         return _an.fetch_overseas_daily_via_tvdatafeed(code)
 
@@ -311,8 +314,11 @@ def test_tv_fallback_respects_time_budget():
             clock['t'] += 10.0          # 거래소마다 10초씩 소모
             return super().get_hist(symbol, exchange, interval, n_bars)
 
+    from types import SimpleNamespace
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
     tv = _SlowTv(hit_exchange=None)
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv), \
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv), \
          patch('modules.analysis.time.sleep'), \
          patch('modules.analysis.time.monotonic', side_effect=lambda: clock['t']):
         assert _an.fetch_overseas_daily_via_tvdatafeed("NASA") is None
@@ -324,8 +330,11 @@ def test_tv_fallback_respects_time_budget():
 
 def test_tv_fallback_budget_does_not_block_fast_success():
     """정상 응답이면 예산과 무관하게 종전대로 값을 돌려준다(동작 축소 금지)."""
+    from types import SimpleNamespace
+    fake_tvd = SimpleNamespace(Interval=SimpleNamespace(in_daily="1d"))
     tv = _FakeTv(hit_exchange="NASDAQ")
-    with patch('modules.analysis._get_tvdatafeed', return_value=tv), \
+    with patch.dict('sys.modules', {'tvDatafeed': fake_tvd}), \
+         patch('modules.analysis._get_tvdatafeed', return_value=tv), \
          patch('modules.analysis.time.sleep'):
         out = _an.fetch_overseas_daily_via_tvdatafeed("QQQ")
     assert out is not None and not out.empty

@@ -40,13 +40,20 @@ def _swallowed(where, exc):
                    f"{type(exc).__name__}: {exc}")
 
 
+def _mask_account_for_log(account):
+    if account is not None and str(account).strip().rstrip("-") == "PAPER":
+        return "PAPER"
+    from core.session import _mask_account
+    return _mask_account(account)
+
+
 def _daily_asset_write_failed(date_str, account, exc):
     """자산 스냅샷 쓰기 실패를 드러낸다.
 
     조회 실패(_swallowed)와 달리 이쪽은 **뒤늦게도 드러나지 않는다** — 다음 주기가
     같은 값을 다시 쓰려 해도 호출부가 '이미 반영했다'고 여기면 재시도 자체가 없다.
     """
-    logger.error(f"[DB] 자산 스냅샷 저장 실패({account} {date_str}) — 입출금 보정과 "
+    logger.error(f"[DB] 자산 스냅샷 저장 실패({_mask_account_for_log(account)} {date_str}) — 입출금 보정과 "
                  f"드로다운 고점이 이 행에 걸려 있습니다: {type(exc).__name__}: {exc}")
 
 
@@ -2142,28 +2149,30 @@ class DBManager:
             # 별도 연결 생성하여 실행 (스레드 로컬 연결 간섭 방지)
             # [수정] VACUUM은 트랜잭션 내에서 실행할 수 없으므로 isolation_level=None (Auto-commit) 설정
             conn = sqlite3.connect(self.db_path, timeout=60, isolation_level=None)
-            if self._is_screen_output_allowed() and config.SCREEN_DEBUG_LEVEL != "OFF":
-                config.console.print("[dim cyan][DB] 데이터베이스 정리 및 최적화(VACUUM) 수행 중...[/dim cyan]")
-            
-            # 1. 오래된 데이터 삭제 (설정된 기간 기준)
-            retention_days = getattr(config, 'DB_DATA_RETENTION_DAYS', 365)
-            if retention_days > 0:
-                conn.execute("DELETE FROM trades WHERE time < date('now', ?)", (f"-{int(retention_days)} days",))
+            try:
+                if self._is_screen_output_allowed() and config.SCREEN_DEBUG_LEVEL != "OFF":
+                    config.console.print("[dim cyan][DB] 데이터베이스 정리 및 최적화(VACUUM) 수행 중...[/dim cyan]")
 
-            # 신호 원장은 감사 증거라 거래 내역보다 훨씬 오래 남긴다(하루 최대 44행).
-            ledger_days = getattr(config, 'SIGNAL_LEDGER_RETENTION_DAYS', 1095)
-            if ledger_days > 0:
-                conn.execute("DELETE FROM signal_ledger WHERE date < ?",
-                             ((datetime.now() - timedelta(days=ledger_days)).strftime("%Y%m%d"),))
-            # 채점 경계 원장은 관측용이라 1년이면 판정에 충분하다(사건 있는 종목만, 하루 수 행).
-            boundary_days = getattr(config, 'SCORE_BOUNDARY_LEDGER_RETENTION_DAYS', 365)
-            if boundary_days > 0:
-                conn.execute("DELETE FROM score_boundary_ledger WHERE date < ?",
-                             ((datetime.now() - timedelta(days=boundary_days)).strftime("%Y%m%d"),))
-            
-            # 2. VACUUM 실행 (공간 회수)
-            conn.execute("VACUUM;")
-            conn.close()
+                # 1. 오래된 데이터 삭제 (설정된 기간 기준)
+                retention_days = getattr(config, 'DB_DATA_RETENTION_DAYS', 365)
+                if retention_days > 0:
+                    conn.execute("DELETE FROM trades WHERE time < date('now', ?)", (f"-{int(retention_days)} days",))
+
+                # 신호 원장은 감사 증거라 거래 내역보다 훨씬 오래 남긴다(하루 최대 44행).
+                ledger_days = getattr(config, 'SIGNAL_LEDGER_RETENTION_DAYS', 1095)
+                if ledger_days > 0:
+                    conn.execute("DELETE FROM signal_ledger WHERE date < ?",
+                                 ((datetime.now() - timedelta(days=ledger_days)).strftime("%Y%m%d"),))
+                # 채점 경계 원장은 관측용이라 1년이면 판정에 충분하다(사건 있는 종목만, 하루 수 행).
+                boundary_days = getattr(config, 'SCORE_BOUNDARY_LEDGER_RETENTION_DAYS', 365)
+                if boundary_days > 0:
+                    conn.execute("DELETE FROM score_boundary_ledger WHERE date < ?",
+                                 ((datetime.now() - timedelta(days=boundary_days)).strftime("%Y%m%d"),))
+
+                # 2. VACUUM 실행 (공간 회수)
+                conn.execute("VACUUM;")
+            finally:
+                conn.close()
             
             if self._is_screen_output_allowed() and config.SCREEN_DEBUG_LEVEL != "OFF":
                 config.console.print("[dim green][DB] 데이터베이스 최적화 완료[/dim green]")
@@ -2468,7 +2477,7 @@ class DBManager:
                 conn.commit()
                 return bool(cursor.rowcount)
             except Exception as e:
-                logger.warning(f"[DB] 순입출금 가산 실패({account} {date_str}): {e}")
+                logger.warning(f"[DB] 순입출금 가산 실패({_mask_account_for_log(account)} {date_str}): {e}")
                 return False
 
     def get_net_transfer_between(self, start_date, end_date, account):
@@ -2520,7 +2529,7 @@ class DBManager:
                 (account, 1 if is_sim else 0, f"{start_date} 00:00:00", f"{end_date} 23:59:59"))
             rows = cursor.fetchall()
         except Exception as e:
-            logger.warning(f"[DB] 구간 실현손익 조회 실패({account} {start_date}~{end_date}): {e}")
+            logger.warning(f"[DB] 구간 실현손익 조회 실패({_mask_account_for_log(account)} {start_date}~{end_date}): {e}")
             return (0, False, 'read') if detail else (0, False)
 
         picked = {}
@@ -2536,7 +2545,7 @@ class DBManager:
                 #  그 금액은 '0'이 아니라 '모른다'다. 0으로 세면 그만큼이 그대로 가짜
                 #  입출금이 된다 — 100만원 이익 실현이 100만원 입금으로 둔갑한다.
                 if "(외부)" in type_str:
-                    logger.info(f"[DB] 실현손익을 모르는 외부 매도가 있다({account} {day}) "
+                    logger.info(f"[DB] 실현손익을 모르는 외부 매도가 있다({_mask_account_for_log(account)} {day}) "
                                 f"— 구간 실현손익을 신뢰할 수 없다.")
                     return (0, False, 'external_sell') if detail else (0, False)
                 continue
@@ -2632,7 +2641,7 @@ class DBManager:
 
         if dropped:
             bad = ", ".join(f"{d:,.0f}원" for d in dropped)
-            logger.warning(f"[DB] 자산 고점에서 고립 이상치 제외(account={account}): {bad} "
+            logger.warning(f"[DB] 자산 고점에서 고립 이상치 제외(account={_mask_account_for_log(account)}): {bad} "
                            f"(중앙값 {median:,.0f}원). daily_asset_history 를 확인하십시오.")
         return max(kept) if kept else median
             
@@ -2687,7 +2696,8 @@ class DBManager:
             _swallowed("get_completed_reserved_orders", e)
             return []
 
-    def update_reserved_order_status(self, order_id, status, odno=None, fail_reason=None):
+    def update_reserved_order_status(self, order_id, status, odno=None, fail_reason=None,
+                                     expected_status=None):
         """예약 주문의 상태를 옮긴다. **성공 여부를 돌려준다.**
 
         [Fix 2026-09-06] 이 writer 만 잠금 재시도도 예외 처리도 없었다. 발주 **뒤에**
@@ -2697,7 +2707,10 @@ class DBManager:
            · **주문번호(odno)가 어디에도 남지 않는다**
          는 상태가 된다([[order-id-invariant]] · 바로 위 '좀비 방지' 주석이 막으려던 것과
          같은 자리다). 다른 writer 와 같은 모양(5회 잠금 재시도 + bool)으로 맞춘다.
+        expected_status 가 주어지면 해당 상태일 때만 전이하고, 실제 변경 여부를 돌려준다.
         """
+        where = "WHERE id=? AND status=?" if expected_status is not None else "WHERE id=?"
+        where_args = (order_id, expected_status) if expected_status is not None else (order_id,)
         with self.lock:
             for attempt in range(5):
                 try:
@@ -2707,12 +2720,18 @@ class DBManager:
                         #  odno 와 발동 시각은 **함께** 적는다. 시각 없이 주문번호만 남으면
                         #  그 행은 날짜 없는 열쇠가 되어 다음 달 같은 번호의 체결에 잡힌다.
                         cursor.execute(
-                            "UPDATE reserved_orders SET status=?, odno=?, triggered_at=? WHERE id=?",
-                            (status, odno, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), order_id))
-                    elif fail_reason: cursor.execute("UPDATE reserved_orders SET status=?, fail_reason=? WHERE id=?", (status, fail_reason, order_id))
-                    else: cursor.execute("UPDATE reserved_orders SET status=? WHERE id=?", (status, order_id))
+                            f"UPDATE reserved_orders SET status=?, odno=?, triggered_at=? {where}",
+                            (status, odno, datetime.now().strftime('%Y-%m-%d %H:%M:%S')) + where_args)
+                    elif fail_reason:
+                        cursor.execute(
+                            f"UPDATE reserved_orders SET status=?, fail_reason=? {where}",
+                            (status, fail_reason) + where_args)
+                    else:
+                        cursor.execute(
+                            f"UPDATE reserved_orders SET status=? {where}",
+                            (status,) + where_args)
                     conn.commit()
-                    return True
+                    return (cursor.rowcount > 0) if expected_status is not None else True
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)

@@ -437,7 +437,8 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                   pyr_next_open=False, sell_structure_ma=None,
                   intraday_status=None, intraday_entry=False, entry_bar_times=None,
                   buy_score_fn=None, daily_loss_limit=None, invest_ratio_fn=None,
-                  reentry_block=False, heat_basis="cost", bear_swing=None):
+                  reentry_block=False, heat_basis="cost", bear_swing=None,
+                  etf_codes=None):
     """N슬롯 포트폴리오 시뮬레이션.
 
     Args:
@@ -852,6 +853,17 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
     stop_px_today = {}          # {code: 그날 마지막 손절 체결가} — reentry_block 전용
     reentry_blocked = 0         # 게이트가 실제로 막은 진입 횟수(빈도부터 센다)
 
+    _etf_code_set = set(etf_codes) if etf_codes else set()
+
+    def _is_etf_code(c):
+        if _etf_code_set:
+            return c in _etf_code_set
+        try:
+            import api as _api_mod
+            return bool(_api_mod.is_domestic_etf_etn(c, ""))
+        except Exception:
+            return False
+
     def _do_sell(code, pos, day, sell_price, reason, holding_days, max_profit, is_bep,
                  ratio=1.0):
         """청산 1건 집행. 종가 경로와 장중 경로가 같은 회계를 쓰도록 한 군데로 모은다.
@@ -865,11 +877,12 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             stop_px_today[code] = sell_price
         qty = pos["qty"] if ratio >= 1.0 else max(1, int(pos["qty"] * ratio))
         partial = qty < pos["qty"]
+        _is_etf = _is_etf_code(code)
         amount = qty * sell_price
-        amount -= trading_cost.sell_fee(amount)
+        amount -= trading_cost.sell_fee(amount, is_etf=_is_etf)
         # 보고 손익은 왕복(매수+매도) 비용을 모두 뺀다. 현금(cash)에는 매수 수수료가
         # 진입 시점에 이미 빠져 있으므로 이 값을 잔고에 더하지 않는다.
-        profit, _ = trading_cost.net_realized_profit(pos["avg"], sell_price, qty)
+        profit, _ = trading_cost.net_realized_profit(pos["avg"], sell_price, qty, is_etf=_is_etf)
         cash += amount
         trades.append({
             "code": code, "date": day, "reason": reason, "profit_amt": profit,
@@ -950,7 +963,8 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
             pyramid_blocked_qty0 += 1
             return False
         add_price = utils.adjust_to_tick(price * (1 + slippage), False) or price
-        add_qty = min(add_qty, int(cash / add_price))
+        # 매수 수수료까지 감당할 수량으로 제한해 잔고 음수를 막는다.
+        add_qty = min(add_qty, int(cash / (add_price * (1 + config.BUY_FEE_RATE))))
         add_sl = default_sl
         if use_atr:
             add_sl = (sl_rate_fn(ref_row, add_price, atr_mult) if sl_rate_fn is not None
@@ -1557,20 +1571,11 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                     row = rows[weakest][day]
                     price = row["close"]
                     sell_price = utils.adjust_to_tick(price * (1 - slippage), False) or price
-                    amount = pos["qty"] * sell_price
-                    amount -= trading_cost.sell_fee(amount)
-                    profit, _ = trading_cost.net_realized_profit(pos["avg"], sell_price, pos["qty"])
-                    cash += amount
                     _sl, _atr_ap, _bep = _effective_sl(pos)
-                    trades.append({
-                        "code": weakest, "date": day, "reason": "교체",
-                        "profit_amt": profit,
-                        "profit": profit / (pos["qty"] * pos["avg"]) * 100,
-                        "days": (parsed[day] - pos["buy_dt"]).days,
-                        "mfe": (pos["high"] - pos["avg"]) / pos["avg"] * 100,
-                        "armed": bool(pos.get("ts_armed_ever")), "bep": bool(_bep),
-                    })
-                    del positions[weakest]
+                    _do_sell(weakest, pos, day, sell_price, "교체",
+                             (parsed[day] - pos["buy_dt"]).days,
+                             (pos["high"] - pos["avg"]) / pos["avg"] * 100,
+                             bool(_bep))
                     rotated_out_today = weakest
                     rotations += 1
 
@@ -1637,6 +1642,8 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                     heat_capped_buys += 1
                 amount = min(amount, capped)
             qty = int(amount / buy_price)
+            while qty > 0 and qty * buy_price + trading_cost.buy_fee(qty * buy_price) > cash:
+                qty -= 1
             if qty < 1:
                 # 배분액 < 1주 값. 실매매는 여기서 배분액을 1주 값까지 끌어올린다
                 #  (trader._execute_buy_orders의 '최소 주문 금액 보정'). 그 초과 허용
@@ -1644,7 +1651,7 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
                 if oversize_limit <= 1.0 or amount <= 0 or buy_price > amount * oversize_limit:
                     skipped_qty0 += 1
                     return False
-                if buy_price > cash:
+                if buy_price + trading_cost.buy_fee(buy_price) > cash:
                     skipped_qty0 += 1
                     return False
                 qty = 1

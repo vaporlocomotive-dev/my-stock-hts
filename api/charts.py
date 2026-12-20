@@ -51,31 +51,40 @@ def get_stock_name_by_code(code, is_overseas):
             except Exception as e:
                 logger.debug(f"KRX 상장목록 종목명 조회 실패({code}): {e}")
     else:
-        # 1. TradingView Screener 우선 조회 (속도 개선)
-        try:
-            from tradingview_screener import Query, Column
-            count, df = Query().set_markets('america').select('description').where(Column('name') == code).limit(1).get_scanner_data()
-            if count > 0 and not df.empty:
-                final_name = df.iloc[0]['description']
-        except Exception as e:
-            logger.debug(f"TV screener stock name fetch error: {e}")
+        if config.session.is_toss:
+            try:
+                from brokers import toss_api
+                stock = toss_api.get_stock(code)
+                if isinstance(stock, dict):
+                    final_name = (str(stock.get('name') or stock.get('koreanName')
+                                      or stock.get('englishName') or stock.get('nameEn') or '').strip() or None)
+            except Exception as e:
+                logger.debug(f"Toss stock name fetch error({code}): {e}")
+        # 1. TradingView Screener 우선 조회 (설치된 환경에서만)
+        if not final_name and ("tradingview_screener" in sys.modules or _has_module("tradingview_screener")):
+            try:
+                from tradingview_screener import Query, Column
+                count, df = Query().set_markets('america').select('description').where(Column('name') == code).limit(1).get_scanner_data()
+                if count > 0 and not df.empty:
+                    final_name = df.iloc[0]['description']
+            except Exception as e:
+                logger.debug(f"TV screener stock name fetch error: {e}")
         
         if not final_name:
-            # 2. yfinance Fallback
+            # 2. yfinance Fallback (전역 sys.stderr 변경 금지 — 멀티스레드 I/O 오류 방지)
             try:
-                with open(os.devnull, 'w') as fnull:
-                    old_stderr = sys.stderr; sys.stderr = fnull
-                    try:
-                        info = _api().yf_ticker_call(code, lambda t: t.info)
-                        if info: final_name = info.get('longName') or info.get('shortName')
-                    except Exception as e:
-                        logger.debug(f"yf.Ticker info fetch error: {e}")
-                    finally: sys.stderr = old_stderr
+                info = _api().yf_ticker_call(code, lambda t: t.info)
+                if info: final_name = info.get('longName') or info.get('shortName')
             except Exception as e:
-                logger.debug(f"yf.Ticker outer block error: {e}")
+                logger.debug(f"yf.Ticker info fetch error: {e}")
             
     if not final_name and code: return code
     return final_name
+
+
+def _has_module(name):
+    import importlib.util
+    return importlib.util.find_spec(name) is not None
 
 def _get_hourly_chart_data(code, is_overseas):
     """시봉(1시간) 데이터 조회 (yfinance 전용)"""
@@ -395,7 +404,9 @@ def _get_weekly_chart_data(code, is_overseas):
     # [추가] 국내 지수·미국채 현물·KRX 금은 지수 화면과 동일한 전용 소스(일봉 리샘플링)를 쓴다.
     kind = index_source_kind(code)
     if kind:
-        return _index_source_chart_data(code, kind, 'weekly')
+        res_df = _index_source_chart_data(code, kind, 'weekly')
+        if (res_df is not None and not res_df.empty) or kind != 'tv_spot' or code == '^US02Y':
+            return res_df
 
     is_index = (code.startswith('^') or code.endswith('=F') or code.endswith('=X')
                 or code == 'DX-Y.NYB' or '-USD' in code or code.endswith('.SS') or code.endswith('.IL'))
@@ -544,7 +555,9 @@ def get_chart_data(code, is_overseas=False, period_type='daily', realtime=True):
     #  조회가 실패하거나 표와 다른 값이 나온다.
     _idx_kind = index_source_kind(code)
     if _idx_kind:
-        return _index_source_chart_data(code, _idx_kind, period_type)
+        res_df = _index_source_chart_data(code, _idx_kind, period_type)
+        if (res_df is not None and not res_df.empty) or _idx_kind != 'tv_spot' or code == '^US02Y':
+            return res_df
 
     # [추가] 토스: yfinance 대상(지수/원자재/환율 등)이 아닌 개별 종목은 토스 캔들로 조회
     _yf_index = (code.startswith('^') or code.endswith('=F') or code.endswith('=X')

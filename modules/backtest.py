@@ -700,7 +700,8 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                       weights=None,
                       execution_noise=False,
                       pyramiding_max_count_limit=None,
-                      pyr_reset_time_stop=False):
+                      pyr_reset_time_stop=False,
+                      is_etf=False):
     """주어진 설정으로 백테스팅 시뮬레이션을 수행하고 결과를 반환
 
     pyr_reset_time_stop: 증액할 때 시간청산 시계를 0으로 되돌리는가. **기본 False = 실매매와 같음**
@@ -709,6 +710,7 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
     """
     from modules import exit_rules as _xr
     from modules.auto_trade import engine as _eng
+    _bt_is_etf = bool(is_etf) and not bool(is_overseas)
     
     # 시뮬레이션 변수
     balance = initial_capital
@@ -960,12 +962,12 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                 # [수정] 포지션 기반으로 수량 및 수익 계산
                 sell_qty = max(1, int(position['qty'] * sell_ratio)) if sell_ratio < 1.0 else position['qty']
                 sell_amt = sell_qty * sell_price
-                sell_amt -= trading_cost.sell_fee(sell_amt, is_overseas)
+                sell_amt -= trading_cost.sell_fee(sell_amt, is_overseas, is_etf=_bt_is_etf)
 
                 # [비용] 보고 손익은 왕복(매수+매도) 비용을 모두 뺀 값이다. 현금(balance)에는
                 #  매수 수수료가 진입 시점에 이미 빠져 있으므로 이 값을 잔고에 더하지 않는다.
                 profit, profit_rate = trading_cost.net_realized_profit(
-                    position['avg_price'], sell_price, sell_qty, is_overseas)
+                    position['avg_price'], sell_price, sell_qty, is_overseas, is_etf=_bt_is_etf)
                 
                 if profit > 0: 
                     win_trades += 1
@@ -1019,6 +1021,9 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
                         # 예수금 한도 내 증액 — 신규 매수와 같이 매수 수수료까지 감당할 수량으로 잡는다
                         buy_fee_rate = config.OVERSEAS_BUY_FEE_RATE if is_overseas else config.BUY_FEE_RATE
                         add_qty = min(add_qty, int(balance / (add_price * (1 + buy_fee_rate))))
+                        if is_overseas:
+                            while add_qty > 0 and add_qty * add_price + trading_cost.buy_fee(add_qty * add_price, True) > balance:
+                                add_qty -= 1
                     if add_price > 0 and add_qty >= 1:
                         # 증액분 손절률: 증액 시점 ATR로 재계산 (가중평균 손절선에 반영)
                         atr_sl_rate = 0.0
@@ -1075,6 +1080,8 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
 
             raw_buy_price = price * (1 + (config.SLIPPAGE_RATE * slippage_mult))
             buy_price = utils.adjust_to_tick(raw_buy_price, is_overseas)
+            if buy_price <= 0:
+                continue
 
             # [Fix: Point 4] ATR 기반 동적 손절률 계산
             atr_sl_rate = 0.0
@@ -1121,6 +1128,9 @@ def simulate_strategy(sim_df, prev_row_init, initial_capital, buy_score_limit, b
             #  수량을 정하면 balance가 음수로 내려가 복리 계산이 어긋난다.
             buy_fee_rate = config.OVERSEAS_BUY_FEE_RATE if is_overseas else config.BUY_FEE_RATE
             buy_qty = int(invest_amt / (buy_price * (1 + buy_fee_rate)))
+            if is_overseas:
+                while buy_qty > 0 and buy_qty * buy_price + trading_cost.buy_fee(buy_qty * buy_price, True) > invest_amt:
+                    buy_qty -= 1
             
             if buy_qty > 0:
                 cost = buy_qty * buy_price

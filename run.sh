@@ -47,6 +47,7 @@ _requirements_list() {
             case "$marker" in
                 *darwin*) [ "$OS_NAME" = "Darwin" ] || continue ;;
                 *linux*)  [ "$OS_NAME" = "Linux" ]  || continue ;;
+                *win*)    continue ;;
             esac
         fi
         line="${line%% @ *}"

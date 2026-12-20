@@ -316,6 +316,8 @@ def valuation_price(code, fallback=0.0):
 def get_domestic_balance():
     """api.get_domestic_balance 대체. (output1 보유목록, output2 요약) 형태."""
     with _lock:
+        if fault_model_enabled():
+            _advance_orders()
         positions = get_positions()
         #  strict — 예수금을 못 읽으면 현금이 통째로 빠진 총자산이 '정상 숫자'로 나간다.
         #  실측(주식 3,500,000 · 현금 6,499,381, 잠금 1회): 총자산 9,999,381 → 3,500,000(-65.0%).
@@ -365,6 +367,8 @@ def get_deposit_balance():
 
     조회 실패는 '예수금 0원'이 아니다 — 던져서 호출부가 구간 실패로 다루게 한다.
     """
+    if fault_model_enabled():
+        _advance_orders()
     cash = int(get_cash(strict=True))
     #  [시험 모델] 미체결 매수 잔량은 주문가능금액에서 뺀다(실계좌와 같다). 즉시 체결에서는 0.
     reserved = int(_reserved_cash())
@@ -525,11 +529,16 @@ def _book_fill(action, code, name, qty, price, odno, now):
         if not pos or int(pos[1]) < qty:
             return _fail(f"가상 보유수량 부족 (요청 {qty} / 보유 {int(pos[1]) if pos else 0})")
         amount = price * qty
-        fee = trading_cost.sell_fee(amount)
+        try:
+            import api as _api_mod
+            _is_etf = bool(_api_mod.is_domestic_etf_etn(code, name or (pos[0] if pos else "")))
+        except Exception:
+            _is_etf = False
+        fee = trading_cost.sell_fee(amount, is_etf=_is_etf)
         avg = float(pos[2])
         # 보고 손익은 왕복 비용을 모두 뺀다(매수 수수료는 진입 시 현금에서 이미 나갔지만,
         # '이 거래로 얼마를 벌었나'는 양쪽을 다 뺀 값이어야 한다 — trading_cost 주석 참조).
-        profit_amt, profit_rate = trading_cost.net_realized_profit(avg, price, qty)
+        profit_amt, profit_rate = trading_cost.net_realized_profit(avg, price, qty, is_etf=_is_etf)
         #  strict — 여기서 0으로 떨어지면 매도대금이 예수금 잔액을 **덮는다**.
         try:
             new_cash = get_cash(strict=True) + amount - fee

@@ -6,7 +6,7 @@ from config import _log_namer, CustomTimedRotatingFileHandler, BASE_DIR
 def test_log_namer_success():
     name = "logs/mystock.log.20260218"
     result = _log_namer(name)
-    assert result == "logs/mystock_20260218.log"
+    assert result.replace("\\", "/") == "logs/mystock_20260218.log"
 
 def test_log_namer_exception():
     name = "invalid_name_format"

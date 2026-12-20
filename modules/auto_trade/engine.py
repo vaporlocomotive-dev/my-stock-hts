@@ -1747,7 +1747,8 @@ class OrderManager:
     def _cleanup_full_sell(self, cleanup_code):
         """전량 매도 체결 확정 후 트레일링 앵커·반익절 이력을 정리한다."""
         try:
-            self.trader.half_tp_cache.discard(cleanup_code)
+            with self.trader._lock:
+                self.trader.half_tp_cache.discard(cleanup_code)
             db_manager.db.delete_half_tp(cleanup_code)
             db_manager.db.delete_trailing_stop(cleanup_code)
             with self.trader._lock:
@@ -1764,7 +1765,8 @@ class OrderManager:
         """
         key = str(odno)
         with self._lock:
-            settled = self._recently_settled_odnos.pop(key, None)
+            recent = getattr(self, '_recently_settled_odnos', None)
+            settled = recent.pop(key, None) if recent is not None else None
             if settled is None:
                 self.sell_cleanup_odnos[key] = code
                 return
@@ -1784,6 +1786,12 @@ class OrderManager:
                             del self.pending_orders[code]
                         self.sell_pre_qty.pop(str(odno), None)
                         self.orphan_alerted.discard(str(odno))
+                        _cf = getattr(self, 'cancel_failures', None)
+                        if _cf is not None:
+                            _cf.pop(str(odno), None)
+                        _cd = getattr(self, 'cancel_deferred', None)
+                        if _cd is not None:
+                            _cd.pop(str(odno), None)
                         self.trader.log(f"[OrderState] 주문 종결({status}): {code} (No.{odno})")
 
                         # [Fix] 전량 매도 앵커 정리는 체결 확정 시에만 수행 (취소/거부 시 앵커 보존)
@@ -1793,9 +1801,13 @@ class OrderManager:
                                 self._cleanup_full_sell(cleanup_code)
                         else:
                             # defer_sell_cleanup 보다 체결 확정이 먼저 도착한 경합 대비
-                            self._recently_settled_odnos[str(odno)] = status
-                            if len(self._recently_settled_odnos) > 256:
-                                self._recently_settled_odnos.pop(next(iter(self._recently_settled_odnos)))
+                            recent = getattr(self, '_recently_settled_odnos', None)
+                            if recent is None:
+                                recent = {}
+                                self._recently_settled_odnos = recent
+                            recent[str(odno)] = status
+                            if len(recent) > 256:
+                                recent.pop(next(iter(recent)))
                         
                         # 체결 완료 시 지연 후 보유 종목 리스트 갱신 출력
                         if status == OrderStatus.FILLED:
@@ -2191,139 +2203,143 @@ class OrderManager:
                 if not self.pending_orders:
                     return
                     
-        try:
-            # 1. API를 통한 미체결 내역 조회
-            unfilled_list = api.get_unfilled_orders()
-            if unfilled_list is not None:
-                # 조회가 됐다 = 미체결 현황을 안다. 시작 시 복구가 실패해 보류됐던
-                # 신규 매수를 여기서 푼다(운영자 개입 없이 자동 복구되어야 한다).
-                self.trader.pending_restore_ok = True
+        target_cano = utils.system_trading_account()[0]
+        if not target_cano:
+            target_cano = getattr(config.session, 'auto_cano', None) or getattr(config.session, 'cano', None)
+        with utils.AccountContext(target_cano):
+            try:
+                # 1. API를 통한 미체결 내역 조회
+                unfilled_list = api.get_unfilled_orders()
+                if unfilled_list is not None:
+                    # 조회가 됐다 = 미체결 현황을 안다. 시작 시 복구가 실패해 보류됐던
+                    # 신규 매수를 여기서 푼다(운영자 개입 없이 자동 복구되어야 한다).
+                    self.trader.pending_restore_ok = True
 
-            api_checked_odnos = set()
-            cancel_seconds = getattr(config, 'UNFILLED_ORDER_CANCEL_SECONDS', 120)
-            now = datetime.now()
-            
-            # API 조회 결과 처리
-            if unfilled_list:
-                for item in unfilled_list:
-                    odno = item.get('odno')
-                    code = item.get('pdno')
-                    name = item.get('prdt_name')
-                    qty = api.safe_int(item.get('rmn_qty'))
-                    ord_time_str = item.get('ord_tmd')
-                    
-                    if not odno or qty <= 0 or not ord_time_str: continue
-                    api_checked_odnos.add(odno)
-                    
-                    # [추가] 외부 앱(MTS/HTS)에서 들어온 신규 미체결 주문 감지 및 DB 등록
-                    #  [Fix 2026-09-06] 날짜 없이 찾으면 **몇 달 전 같은 번호**의 행이
-                    #   잡혀 이 주문이 '이미 아는 주문'으로 읽힌다 — 거래소에 살아 있는
-                    #   외부 주문이 원장에도 안 남고 알림도 안 나간다([[odno-daily-reset]]).
-                    _scope = utils.odno_scope_date(item)
-                    trade = db_manager.db.get_trade_by_odno(odno, on_date=_scope)
-                    if not trade:
-                        sll_buy_name = item.get('sll_buy_dvsn_cd_name')
-                        if not sll_buy_name:
-                            sll_buy_cd = item.get('sll_buy_dvsn_cd', '')
-                            sll_buy_name = "매수" if sll_buy_cd == "02" else ("매도" if sll_buy_cd == "01" else "주문")
-                            
-                        price = api.safe_float(item.get('ord_unpr'), default=0.0)
-                        t_type = f"{sll_buy_name}(외부)"
-                        
-                        # DB에 접수 상태로 기록
-                        db_manager.db.insert_trade(
-                            t_type, code, name, qty, price, odno, 
-                            order_status="접수", reason="앱(MTS)/HTS 외부 주문 감지"
-                        )
-                        
-                        self.trader.log(f"[외부 주문 감지] {name}({code}) {sll_buy_name} {qty}주 (No.{odno})")
-                        msg = f"📡 [{sll_buy_name} 외부접수] {name}({code})\n수량: {qty}주\n단가: {int(price):,}원\n주문번호: {utils.format_order_no(odno)}\n사유: 앱(MTS)/HTS 등 외부 주문 감지"
-                        api.send_telegram_message(msg)
+                api_checked_odnos = set()
+                cancel_seconds = getattr(config, 'UNFILLED_ORDER_CANCEL_SECONDS', 120)
+                now = datetime.now()
 
+                # API 조회 결과 처리
+                if unfilled_list:
+                    for item in unfilled_list:
+                        odno = item.get('odno')
+                        code = item.get('pdno')
+                        name = item.get('prdt_name')
+                        qty = api.safe_int(item.get('rmn_qty'))
+                        ord_time_str = item.get('ord_tmd')
+
+                        if not odno or qty <= 0 or not ord_time_str: continue
+                        api_checked_odnos.add(odno)
+
+                        # [추가] 외부 앱(MTS/HTS)에서 들어온 신규 미체결 주문 감지 및 DB 등록
+                        #  [Fix 2026-09-06] 날짜 없이 찾으면 **몇 달 전 같은 번호**의 행이
+                        #   잡혀 이 주문이 '이미 아는 주문'으로 읽힌다 — 거래소에 살아 있는
+                        #   외부 주문이 원장에도 안 남고 알림도 안 나간다([[odno-daily-reset]]).
+                        _scope = utils.odno_scope_date(item)
                         trade = db_manager.db.get_trade_by_odno(odno, on_date=_scope)
+                        if not trade:
+                            sll_buy_name = item.get('sll_buy_dvsn_cd_name')
+                            if not sll_buy_name:
+                                sll_buy_cd = item.get('sll_buy_dvsn_cd', '')
+                                sll_buy_name = "매수" if sll_buy_cd == "02" else ("매도" if sll_buy_cd == "01" else "주문")
 
-                    # [안전장치] 거래소에 살아 있는 주문은 **DB에 기록이 있든 없든** 메모리
-                    #  추적에 올린다. 종전에는 이 등록이 '외부 주문'(DB에 없는 주문) 분기
-                    #  안에만 있어서, 재기동 후에는 자기가 낸 주문이 DB에 있다는 이유로
-                    #  건너뛰어졌다. pending_orders는 메모리라 재기동하면 비는데, is_pending이
-                    #  False가 되면 같은 종목에 **두 번째 주문**이 나간다(중복 진입).
-                    self._track_open_order(code, odno)
+                            price = api.safe_float(item.get('ord_unpr'), default=0.0)
+                            t_type = f"{sll_buy_name}(외부)"
 
-                    try:
-                        #  산식은 core.utils 가 단독 보유한다 — 자정을 넘기면 '오늘 날짜 +
-                        #  HHMMSS' 가 미래가 되어 경과 초가 음수가 되고, 미체결이 영원히
-                        #  자동 취소되지 않는다(그 종목은 is_pending 이라 손절 판정에서도 빠진다).
-                        elapsed = utils.order_age_seconds(ord_time_str, now,
-                                                          ord_dt=item.get('ord_dt'))
-                        
-                        if elapsed >= cancel_seconds:
-                            # [추가] 외부에서 들어온 주문은 시스템이 자동 취소(타임아웃)하지 않도록 보호
-                            if trade and "(외부)" in trade.get('type', ''):
-                                continue
+                            # DB에 접수 상태로 기록
+                            db_manager.db.insert_trade(
+                                t_type, code, name, qty, price, odno,
+                                order_status="접수", reason="앱(MTS)/HTS 외부 주문 감지"
+                            )
 
-                            # 휴게에서 이미 한 번 거부된 취소는 간격을 두고 다시 낸다.
-                            _deferred_at = self.cancel_deferred.get(str(odno))
-                            if (_deferred_at is not None and api.domestic_break_window(now)
-                                    and (now - _deferred_at).total_seconds() < self.BREAK_CANCEL_RETRY_SECONDS):
-                                continue
+                            self.trader.log(f"[외부 주문 감지] {name}({code}) {sll_buy_name} {qty}주 (No.{odno})")
+                            msg = f"📡 [{sll_buy_name} 외부접수] {name}({code})\n수량: {qty}주\n단가: {int(price):,}원\n주문번호: {utils.format_order_no(odno)}\n사유: 앱(MTS)/HTS 등 외부 주문 감지"
+                            api.send_telegram_message(msg)
 
-                            self.trader.log(f"[미체결 관리] {name}({code}) 주문({odno})이 {int(elapsed)}초 동안 체결되지 않아 취소합니다.")
-                            
-                            #  [Fix 2026-09-06] 예외도 '취소 실패'다. revise_cancel_order 는
-                            #   OrderOutcomeUnknown 만 dict 로 바꾸고, 네트워크·파싱·계좌
-                            #   파라미터 준비 실패는 그대로 올린다. 종전에는 그 예외가 바깥의
-                            #   `except Exception: pass` 로 새어 나가 아래 _note_cancel_failure
-                            #   가 아예 불리지 않았다 — 누적도 경보도 없이, 그 종목의 손절만
-                            #   무기한 멈췄다(is_pending 인 종목은 매도 워커에서 빠진다).
-                            try:
-                                res = api.revise_cancel_order("domestic", "cancel", odno, code, qty, "0", "02", "00")
-                            except Exception as _ce:
-                                res = {'rt_cd': '1', 'msg_cd': 'CANCEL_EXCEPTION',
-                                       'msg1': f'{type(_ce).__name__}: {_ce}', 'output': {}}
-                            
-                            if res.get('rt_cd') == '0':
-                                trade = db_manager.db.get_trade_by_odno(
-                                    odno, on_date=utils.odno_scope_date())
-                                t_type = ""
-                                if trade:
-                                    t_str = trade.get('type', '')
-                                    t_type = "매수" if "buy" in t_str.lower() or "매수" in t_str else ("매도" if "sell" in t_str.lower() or "매도" in t_str else "")
-                                type_label = f"{t_type}취소" if t_type else "주문 취소"
-                                api.send_telegram_message(f"🗑 [{type_label}] {name} {qty}주\n사유: 미체결 시간 초과 ({int(elapsed)}초)")
-                                
-                                # [추가] DB에 취소 이력 남기기 (CANCELED 알림 중복 방지)
-                                # 지점 코드 폴백 제거(주문번호가 아니다). 취소 이력 행의
-                                #  키는 없으면 합성값으로 남긴다 — 합성이라는 게 보인다.
-                                cancel_odno = str((res.get('output') or {}).get('ODNO') or '').strip() or f"CANCEL_{odno}"
-                                db_manager.db.insert_trade(f"{t_type}취소(자동)", code, name, qty, 0, cancel_odno, org_odno=odno, reason=f"미체결 시간 초과 (자동 취소)", order_status="취소")
-                                self.cancel_failures.pop(str(odno), None)
-                                self.cancel_deferred.pop(str(odno), None)
-                            elif (str(res.get('msg_cd') or '') == self.ORDER_HOURS_CLOSED
-                                  and api.domestic_break_window(now)):
-                                # 휴게라 거래소가 안 받는 것 — 실패로 세지 않는다. 휴게 밖에서
-                                #  같은 코드가 오면 아래 평소 경로로 세어 경보까지 간다.
-                                self._defer_cancel_in_break(odno, code, name, now)
-                            else:
-                                # [Fix] 종전에는 실패를 로그 한 줄로 넘겨, 취소가 계속 실패하면
-                                #  pending이 영원히 안 풀렸다. 그 종목은 is_pending 때문에 매도
-                                #  판정에서 빠지므로 보호 공백이 무기한이 된다. 연속 실패를 세어
-                                #  한도를 넘으면 경보한다(운영자 개입 없이는 복구 불가한 상태다).
-                                self._note_cancel_failure(odno, code, name, res, elapsed)
-                    except Exception as e:
-                        #  [Fix 2026-09-06] 종전에는 `pass` 였다. 이 블록에는 취소 발주와
-                        #   취소 이력 기록이 들어 있어, 무엇이 깨졌는지 모르면 다음 주기가
-                        #   같은 일을 반복하는지조차 알 수 없다. 한 주문이 깨져도 나머지
-                        #   주문은 계속 본다(루프는 유지) — 흔적만 남긴다.
-                        logger.warning(f"[미체결 관리] {name}({code}) 주문 {odno} 처리 중 "
-                                       f"오류: {type(e).__name__}: {e}")
+                            trade = db_manager.db.get_trade_by_odno(odno, on_date=_scope)
 
-            # 2. [추가] API에는 없지만 로컬에는 남아있는 주문 처리 (API 누락 대응)
-            # 모의투자 등에서 API가 미체결 내역을 반환하지 않는 경우, 로컬 상태를 믿고 강제 확인
+                        # [안전장치] 거래소에 살아 있는 주문은 **DB에 기록이 있든 없든** 메모리
+                        #  추적에 올린다. 종전에는 이 등록이 '외부 주문'(DB에 없는 주문) 분기
+                        #  안에만 있어서, 재기동 후에는 자기가 낸 주문이 DB에 있다는 이유로
+                        #  건너뛰어졌다. pending_orders는 메모리라 재기동하면 비는데, is_pending이
+                        #  False가 되면 같은 종목에 **두 번째 주문**이 나간다(중복 진입).
+                        self._track_open_order(code, odno)
 
-            # 3. [안전장치] 어느 경로로도 풀리지 않는 '고아' 주문 경보
-            self._alert_orphan_pending(api_checked_odnos, cancel_seconds, now)
-        except Exception as e:
-            self.trader.log(f"미체결 관리 중 오류: {e}")
+                        try:
+                            #  산식은 core.utils 가 단독 보유한다 — 자정을 넘기면 '오늘 날짜 +
+                            #  HHMMSS' 가 미래가 되어 경과 초가 음수가 되고, 미체결이 영원히
+                            #  자동 취소되지 않는다(그 종목은 is_pending 이라 손절 판정에서도 빠진다).
+                            elapsed = utils.order_age_seconds(ord_time_str, now,
+                                                              ord_dt=item.get('ord_dt'))
+
+                            if elapsed >= cancel_seconds:
+                                # [추가] 외부에서 들어온 주문은 시스템이 자동 취소(타임아웃)하지 않도록 보호
+                                if trade and "(외부)" in trade.get('type', ''):
+                                    continue
+
+                                # 휴게에서 이미 한 번 거부된 취소는 간격을 두고 다시 낸다.
+                                _deferred_at = self.cancel_deferred.get(str(odno))
+                                if (_deferred_at is not None and api.domestic_break_window(now)
+                                        and (now - _deferred_at).total_seconds() < self.BREAK_CANCEL_RETRY_SECONDS):
+                                    continue
+
+                                self.trader.log(f"[미체결 관리] {name}({code}) 주문({odno})이 {int(elapsed)}초 동안 체결되지 않아 취소합니다.")
+
+                                #  [Fix 2026-09-06] 예외도 '취소 실패'다. revise_cancel_order 는
+                                #   OrderOutcomeUnknown 만 dict 로 바꾸고, 네트워크·파싱·계좌
+                                #   파라미터 준비 실패는 그대로 올린다. 종전에는 그 예외가 바깥의
+                                #   `except Exception: pass` 로 새어 나가 아래 _note_cancel_failure
+                                #   가 아예 불리지 않았다 — 누적도 경보도 없이, 그 종목의 손절만
+                                #   무기한 멈췄다(is_pending 인 종목은 매도 워커에서 빠진다).
+                                try:
+                                    res = api.revise_cancel_order("domestic", "cancel", odno, code, qty, "0", "02", "00")
+                                except Exception as _ce:
+                                    res = {'rt_cd': '1', 'msg_cd': 'CANCEL_EXCEPTION',
+                                           'msg1': f'{type(_ce).__name__}: {_ce}', 'output': {}}
+
+                                if res.get('rt_cd') == '0':
+                                    trade = db_manager.db.get_trade_by_odno(
+                                        odno, on_date=utils.odno_scope_date())
+                                    t_type = ""
+                                    if trade:
+                                        t_str = trade.get('type', '')
+                                        t_type = "매수" if "buy" in t_str.lower() or "매수" in t_str else ("매도" if "sell" in t_str.lower() or "매도" in t_str else "")
+                                    type_label = f"{t_type}취소" if t_type else "주문 취소"
+                                    api.send_telegram_message(f"🗑 [{type_label}] {name} {qty}주\n사유: 미체결 시간 초과 ({int(elapsed)}초)")
+
+                                    # [추가] DB에 취소 이력 남기기 (CANCELED 알림 중복 방지)
+                                    # 지점 코드 폴백 제거(주문번호가 아니다). 취소 이력 행의
+                                    #  키는 없으면 합성값으로 남긴다 — 합성이라는 게 보인다.
+                                    cancel_odno = str((res.get('output') or {}).get('ODNO') or '').strip() or f"CANCEL_{odno}"
+                                    db_manager.db.insert_trade(f"{t_type}취소(자동)", code, name, qty, 0, cancel_odno, org_odno=odno, reason=f"미체결 시간 초과 (자동 취소)", order_status="취소")
+                                    self.cancel_failures.pop(str(odno), None)
+                                    self.cancel_deferred.pop(str(odno), None)
+                                elif (str(res.get('msg_cd') or '') == self.ORDER_HOURS_CLOSED
+                                      and api.domestic_break_window(now)):
+                                    # 휴게라 거래소가 안 받는 것 — 실패로 세지 않는다. 휴게 밖에서
+                                    #  같은 코드가 오면 아래 평소 경로로 세어 경보까지 간다.
+                                    self._defer_cancel_in_break(odno, code, name, now)
+                                else:
+                                    # [Fix] 종전에는 실패를 로그 한 줄로 넘겨, 취소가 계속 실패하면
+                                    #  pending이 영원히 안 풀렸다. 그 종목은 is_pending 때문에 매도
+                                    #  판정에서 빠지므로 보호 공백이 무기한이 된다. 연속 실패를 세어
+                                    #  한도를 넘으면 경보한다(운영자 개입 없이는 복구 불가한 상태다).
+                                    self._note_cancel_failure(odno, code, name, res, elapsed)
+                        except Exception as e:
+                            #  [Fix 2026-09-06] 종전에는 `pass` 였다. 이 블록에는 취소 발주와
+                            #   취소 이력 기록이 들어 있어, 무엇이 깨졌는지 모르면 다음 주기가
+                            #   같은 일을 반복하는지조차 알 수 없다. 한 주문이 깨져도 나머지
+                            #   주문은 계속 본다(루프는 유지) — 흔적만 남긴다.
+                            logger.warning(f"[미체결 관리] {name}({code}) 주문 {odno} 처리 중 "
+                                           f"오류: {type(e).__name__}: {e}")
+
+                # 2. [추가] API에는 없지만 로컬에는 남아있는 주문 처리 (API 누락 대응)
+                # 모의투자 등에서 API가 미체결 내역을 반환하지 않는 경우, 로컬 상태를 믿고 강제 확인
+
+                # 3. [안전장치] 어느 경로로도 풀리지 않는 '고아' 주문 경보
+                self._alert_orphan_pending(api_checked_odnos, cancel_seconds, now)
+            except Exception as e:
+                self.trader.log(f"미체결 관리 중 오류: {e}")
 
     # 고아 판정 유예 배수 — 취소 타임아웃의 몇 배가 지나야 '비정상'으로 볼 것인가.
     #  ACCEPTED(정상 접수 대기)를 곧바로 경보하면 평범한 지정가 대기가 전부 알림이 된다.
@@ -2403,6 +2419,18 @@ class OrderManager:
             if not orders:
                 self.pending_orders.pop(code, None)
             self.sell_pre_qty.pop(str(odno), None)
+            _oa = getattr(self, 'orphan_alerted', None)
+            if _oa is not None:
+                _oa.discard(str(odno))
+            _sc = getattr(self, 'sell_cleanup_odnos', None)
+            if _sc is not None:
+                _sc.pop(str(odno), None)
+            _cf = getattr(self, 'cancel_failures', None)
+            if _cf is not None:
+                _cf.pop(str(odno), None)
+            _cd = getattr(self, 'cancel_deferred', None)
+            if _cd is not None:
+                _cd.pop(str(odno), None)
         self.trader.log(f"[고아주문 해제] {code} No.{utils.format_order_no(odno)} — "
                         f"당일 주문내역에서 잔량 0(종결) 확인 → 대기 해제. "
                         f"이 종목의 손절·트레일링 판정이 다시 돌아갑니다")

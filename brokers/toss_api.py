@@ -13,10 +13,13 @@
 # (KIS 화면 코드가 기대하는 형태로의 변환은 api.py 어댑터 계층에서 수행한다.)
 # -----------------------------------------------------------------------------
 import json
+import os
+import sqlite3
 import time
 import logging
 import threading
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import requests
@@ -127,26 +130,64 @@ def _outcome_unknown(exc):
 # =========================================================================
 # 인증 (OAuth2 Client Credentials)
 # =========================================================================
+@contextmanager
+def _cross_process_token_lock():
+    """프로세스 간 토스 OAuth 토큰 발급 직렬화 (단일 활성 토큰 폐기 경합 방지)."""
+    cache_file = getattr(config, "TOKEN_CACHE_FILE", None) or os.path.join("json", "token_cache.json")
+    lock_dir = os.path.dirname(os.path.abspath(str(cache_file)))
+    conn = None
+    try:
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_path = os.path.join(lock_dir, "toss_token.lock.sqlite")
+        conn = sqlite3.connect(lock_path, timeout=15.0, isolation_level=None)
+        conn.execute("BEGIN EXCLUSIVE")
+    except Exception as e:
+        logger.debug(f"[Toss] 프로세스 간 토큰 락 생략(폴백 진행): {e}")
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+    try:
+        yield
+    finally:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def get_access_token(force_refresh=False, stale_token=None):
     """토스 access token을 발급/캐시한다. 실패 시 None.
 
     stale_token: 401을 맞은 '죽은 토큰'. force_refresh와 함께 주면, 락을 잡은 시점에
-      캐시 토큰이 이미 그것과 달라진 경우(= 다른 스레드가 먼저 재발급 완료) 재발급하지
-      않고 그 토큰을 그대로 쓴다. 여러 스레드가 동시에 401을 맞았을 때 저마다 재발급해
-      서로의 토큰을 무효화하는 폭주를 막는다.
+      캐시 토큰이 이미 그것과 달라진 경우(= 다른 스레드/프로세스가 먼저 재발급 완료)
+      재발급하지 않고 그 토큰을 그대로 쓴다.
     """
-    with _token_lock:
+    with _token_lock, _cross_process_token_lock():
         if not force_refresh:
-            cached = config.session.get_valid_token("TOSS")
+            try:
+                cached = config.session.get_valid_token("TOSS", force_disk_reload=True)
+            except TypeError:
+                cached = config.session.get_valid_token("TOSS")
             if cached:
                 return cached
         elif stale_token:
-            cached = config.session.get_valid_token("TOSS")
+            try:
+                cached = config.session.get_valid_token("TOSS", force_disk_reload=True)
+            except TypeError:
+                cached = config.session.get_valid_token("TOSS")
             if cached and cached != stale_token:
                 # 동시에 401을 맞은 스레드들은 모두 아래 warning을 남기므로, 로그만 봐서는
                 # '한 번 재발급 + 나머지 재사용'인지 '전부 재발급(폭주)'인지 구분되지 않는다.
                 # 재사용을 명시해 다음 발생 시 원인을 바로 가릴 수 있게 한다.
-                logger.info("[Toss] 401 복구: 다른 스레드가 발급한 토큰 재사용 (재발급 생략)")
+                logger.info("[Toss] 401 복구: 다른 스레드/프로세스가 발급한 토큰 재사용 (재발급 생략)")
                 return cached
 
         key = config.session.toss_app_key
@@ -250,6 +291,10 @@ def _request(method, path, group, params=None, json_body=None, account=True, ret
     TossOrderOutcomeUnknown 으로 올린다 — 호출부가 조회로 대사한다.
     (연결조차 못 한 ConnectTimeout, 서버가 실행 없이 거절한 429·401 은 그대로 재시도한다.)
     """
+    # 계좌 목록에는 계좌 헤더가 붙지 않으므로 ACCOUNT 그룹도 차단한다.
+    if getattr(config.session, "is_paper", False) and (account or group == "ACCOUNT" or method != "GET"):
+        raise TossApiError("paper-read-only", "가상투자에서는 토스 시세 API만 호출할 수 있습니다.")
+
     token = get_access_token()
     if not token:
         raise TossApiError("no-token", "토스 액세스 토큰 발급 실패", status=401)
@@ -308,7 +353,7 @@ def _request(method, path, group, params=None, json_body=None, account=True, ret
                         wait = val
                 except (TypeError, ValueError):
                     wait = 1.0
-            wait = max(0.0, min(wait, 60.0))
+            wait = max(1.0, min(wait, 60.0))
             # 해당 그룹에 쿨다운을 적용해 후속 호출이 자동으로 양보하도록 한다.
             _note_rate_limited(group, wait)
             if attempt < retries:
@@ -405,6 +450,8 @@ def resolve_account_seq(force=False):
     지정했으면 **정확히 하나**가 맞아야 한다. 0개·2개 이상이면 None 이고 기동 점검(main)이
     실패로 멈춘다. 모르는 것을 '괜찮다'로 접지 않는다([[unknown-vs-empty]] 계열).
     """
+    if getattr(config.session, "is_paper", False):
+        return None
     if not force and config.session.toss_account_seq is not None:
         return config.session.toss_account_seq
 
@@ -690,7 +737,7 @@ def get_commissions():
 def get_short_selling(symbol, count=30):
     """공매도 동향 조회 (국내종목 전용)"""
     res = _request("GET", f"/api/v1/stocks/{symbol}/short-selling", 
-                   group="STOCK_TRADING_TREND", params={"count": count})
+                   group="STOCK_TRADING_TREND", params={"count": count}, account=False)
     if res and "records" in res:
         return res["records"]
     return []
@@ -698,7 +745,7 @@ def get_short_selling(symbol, count=30):
 def get_investor_trend(symbol, count=10):
     """투자자별 매매동향 조회 (국내종목 전용)"""
     return _request("GET", f"/api/v1/stocks/{symbol}/investor-trading", 
-                    group="STOCK_TRADING_TREND", params={"count": count}) or {}
+                    group="STOCK_TRADING_TREND", params={"count": count}, account=False) or {}
 
 
 # =========================================================================

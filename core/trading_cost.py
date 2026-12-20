@@ -23,21 +23,23 @@ def buy_fee(amount, is_overseas=False):
     return int(float(amount) * config.BUY_FEE_RATE)
 
 
-def sell_fee(amount, is_overseas=False):
-    """매도 비용. 국내는 위탁수수료 + 증권거래세, 해외는 위탁수수료만.
+def sell_fee(amount, is_overseas=False, is_etf=False):
+    """매도 비용. 국내 주식은 위탁수수료 + 증권거래세, 국내 ETF/ETN 및 해외는 위탁수수료만.
 
     [주의] 증권거래세는 국내 세목이다. 해외에 국내 요율을 쓰면 없는 세금을 물리면서
       정작 국내보다 비싼 해외 수수료는 빠진다(2026-08-10 분리 전이 그랬다).
+      국내 ETF/ETN 역시 증권거래세 면제 대상이므로 BUY_FEE_RATE(위탁수수료)만 부과한다.
     """
     if is_overseas:
         return float(amount) * config.OVERSEAS_SELL_FEE_RATE
-    return int(float(amount) * config.SELL_FEE_RATE)
+    rate = config.BUY_FEE_RATE if is_etf else config.SELL_FEE_RATE
+    return int(float(amount) * rate)
 
 
-def round_trip_cost(buy_price, sell_price, qty, is_overseas=False):
+def round_trip_cost(buy_price, sell_price, qty, is_overseas=False, is_etf=False):
     """왕복 거래비용(매수 수수료 + 매도 수수료·세)."""
     return (buy_fee(float(buy_price) * qty, is_overseas)
-            + sell_fee(float(sell_price) * qty, is_overseas))
+            + sell_fee(float(sell_price) * qty, is_overseas, is_etf=is_etf))
 
 
 def gross_realized_profit(buy_price, sell_price, qty):
@@ -65,7 +67,7 @@ def costs_in_realized():
         return False
 
 
-def realized_profit(buy_price, sell_price, qty, is_overseas=False):
+def realized_profit(buy_price, sell_price, qty, is_overseas=False, is_etf=False):
     """기록·알림·통계에 쓰는 실현손익 — (profit_amt, profit_rate%, cost_amt) 반환.
 
     정책은 costs_in_realized() 하나가 정한다:
@@ -88,14 +90,14 @@ def realized_profit(buy_price, sell_price, qty, is_overseas=False):
     if not valid:
         return 0.0, 0.0, 0.0            # 입력 불량 — '모름'
     gross, grate = gross_realized_profit(buy_price, sell_price, qty)
-    cost = round_trip_cost(buy_price, sell_price, qty, is_overseas)
+    cost = round_trip_cost(buy_price, sell_price, qty, is_overseas, is_etf=is_etf)
     if costs_in_realized():
         net = gross - cost
         return net, (net / (float(buy_price) * int(qty))) * 100, 0.0
     return gross, grate, float(cost)
 
 
-def net_realized_profit(buy_price, sell_price, qty, is_overseas=False):
+def net_realized_profit(buy_price, sell_price, qty, is_overseas=False, is_etf=False):
     """실현손익 = 총손익 − 왕복 비용. (profit_amt, profit_rate%) 반환.
 
     [왜 왕복인가] 매수 수수료는 진입 때 이미 현금에서 나갔지만, '이 거래로 얼마를
@@ -117,7 +119,7 @@ def net_realized_profit(buy_price, sell_price, qty, is_overseas=False):
         return 0.0, 0.0
 
     gross = (sell_price - buy_price) * qty
-    profit = gross - round_trip_cost(buy_price, sell_price, qty, is_overseas)
+    profit = gross - round_trip_cost(buy_price, sell_price, qty, is_overseas, is_etf=is_etf)
     return profit, (profit / basis) * 100
 
 

@@ -95,3 +95,39 @@ def test_brokers_names_do_not_join_the_api_namespace():
     assert api._NAME_INDEX["get_investor_trend"][0].__name__ == "api.quotes.price", (
         "api.get_investor_trend 가 KIS(api.quotes.price) 가 아닌 다른 계층으로 해석된다"
     )
+
+
+def test_api_package_patch_undo_preserves_submodule_attributes(monkeypatch):
+    """pytest 9.x MonkeyPatch 와 mock.patch(..., create=True) 종료의 delattr 이 서브모듈 속성을 지우지 않아야 한다."""
+    from unittest.mock import patch
+    import api
+
+    orig = api.auth.call_api
+    fake1 = lambda *a, **k: {"fake": 1}
+    fake2 = lambda *a, **k: {"fake": 2}
+
+    with monkeypatch.context() as m1:
+        m1.setattr(api, "call_api", fake1)
+        assert api.call_api is fake1 and api.auth.call_api is fake1
+        with monkeypatch.context() as m2:
+            m2.setattr(api, "call_api", fake2)
+            assert api.call_api is fake2 and api.auth.call_api is fake2
+        assert api.call_api is fake1 and api.auth.call_api is fake1
+    assert api.call_api is orig and api.auth.call_api is orig
+
+    with patch.object(api, "call_api", fake1, create=True):
+        assert api.auth.call_api is fake1
+    assert api.call_api is orig and api.auth.call_api is orig
+
+    with monkeypatch.context() as m3:
+        m3.setattr(api, "_TEMP_NON_LAYER_ATTR", 123, raising=False)
+        assert api._TEMP_NON_LAYER_ATTR == 123
+    assert not hasattr(api, "_TEMP_NON_LAYER_ATTR")
+
+    # monkeypatch 와 unittest.mock.patch.object 를 섞어도 스택이 어긋나지 않아야 한다.
+    with monkeypatch.context() as m4:
+        m4.setattr(api, "call_api", fake1)
+        with patch.object(api, "call_api", fake2):
+            assert api.auth.call_api is fake2
+        assert api.auth.call_api is fake1
+    assert api.call_api is orig and api.auth.call_api is orig

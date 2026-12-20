@@ -138,7 +138,27 @@ def test_realpath_가_chart_밖이면_지우지_않는다(chart_dir, tmp_path):
     """파일명 검사를 우회한 심볼릭 링크도 realpath 검사에서 막힌다."""
     outside = tmp_path / "outside.png"; outside.write_bytes(b"s")
     link = os.path.join(chart_dir, "link.png")
-    os.symlink(str(outside), link)
+    try:
+        os.symlink(str(outside), link)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:
+            pytest.skip("Windows 심볼릭 링크 권한 없음(개발자 모드 또는 관리자 권한 필요)")
+        raise
+    ok, msg = wd.delete_chart_file(chart_dir, "link.png")
+    assert (ok, msg) == (False, "not found")
+    assert outside.exists()
+
+
+def test_realpath_가_chart_밖이면_지우지_않는다_mocked(chart_dir, tmp_path, monkeypatch):
+    """심볼릭 링크 권한이 없는 Windows 에서도 realpath 경계 검사를 직접 검증한다."""
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"s")
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda p: str(outside) if str(p).endswith("link.png") else real_realpath(p),
+    )
     ok, msg = wd.delete_chart_file(chart_dir, "link.png")
     assert (ok, msg) == (False, "not found")
     assert outside.exists()

@@ -50,6 +50,12 @@ def test_tvdatafeed_지수_조회는_바깥_경로를_부르지_않는다(monkey
     def _forbidden(*a, **k):
         raise AssertionError("지수 조회가 바깥 경로를 불렀다 — 순환의 변이 되살아났다")
 
+    from types import SimpleNamespace
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "tvDatafeed",
+        SimpleNamespace(Interval=SimpleNamespace(in_daily="1d")),
+    )
     monkeypatch.setattr(api, "get_chart_data", _forbidden)
     monkeypatch.setattr(api, "fetch_yfinance_data", _forbidden)
     monkeypatch.setattr(analysis, "_get_tvdatafeed", lambda: _FakeTv())

@@ -8,6 +8,7 @@ import logging
 import os
 import pickle
 import sqlite3
+import sys
 import threading
 import time
 import concurrent.futures
@@ -656,64 +657,64 @@ def prefetch_multiple_current_prices(codes, is_overseas=False, include_investor=
                     for _ in codes: progress_updater()
                 return
 
-        # 1. TradingView 일괄 조회 (가장 빠름, 단 1회의 HTTP 요청으로 모두 해결)
+        # 1. TradingView 일괄 조회 (가장 빠름, 단 1회의 HTTP 요청으로 모두 해결; 미설치 시 생략)
         tv_success_codes = set()
-        try:
-            from tradingview_screener import Query
-            _, df = Query().set_markets('america').select('name', 'close', 'change_abs', 'volume', 'High.52Week', 'premarket_close', 'postmarket_close').get_tickers(codes)
-            
-            if df is not None and not df.empty:
-                for _, row in df.iterrows():
-                    ticker = row.get('ticker')
-                    if not ticker: continue
-                    
-                    close_p = row.get('close')
-                    change_abs = row.get('change_abs')
-                    
-                    pre_close = row.get('premarket_close')
-                    post_close = row.get('postmarket_close')
-                    is_extended = False
-                    if pd.notna(post_close) and post_close > 0:
-                        close_p = post_close
-                        is_extended = True
-                    elif pd.notna(pre_close) and pre_close > 0:
-                        close_p = pre_close
-                        is_extended = True
+        import importlib.util
+        has_tv = ("tradingview_screener" in sys.modules
+                  or importlib.util.find_spec("tradingview_screener") is not None)
+        if has_tv:
+            try:
+                from tradingview_screener import Query
+                _, df = Query().set_markets('america').select('name', 'close', 'change_abs', 'volume', 'High.52Week', 'premarket_close', 'postmarket_close').get_tickers(codes)
 
-                    if pd.isna(close_p): continue
+                if df is not None and not df.empty:
+                    for _, row in df.iterrows():
+                        ticker = row.get('ticker')
+                        if not ticker: continue
 
-                    prev_close = None
-                    if pd.notna(row.get('close')) and pd.notna(change_abs):
-                        prev_close = row.get('close') - change_abs
+                        close_p = row.get('close')
+                        change_abs = row.get('change_abs')
 
-                    data = {
-                        'last_price': close_p,
-                        'regular_market_previous_close': prev_close,
-                        'last_volume': row.get('volume', 0),
-                        'year_high': row.get('High.52Week'),
-                        'src': 'tv',
-                        'is_extended': is_extended
-                    }
-                    _api()._set_micro_cache(f"yf_fi_{ticker}", data)
-                    tv_success_codes.add(ticker)
-                    if progress_updater: progress_updater()
-        except Exception as e:
-            logger.debug(f"TV Screener prefetch error: {e}")
-            pass
-            
-        # 2. TV 조회에 실패한 종목들만 yfinance 병렬 워커로 Fallback
+                        pre_close = row.get('premarket_close')
+                        post_close = row.get('postmarket_close')
+                        is_extended = False
+                        if pd.notna(post_close) and post_close > 0:
+                            close_p = post_close
+                            is_extended = True
+                        elif pd.notna(pre_close) and pre_close > 0:
+                            close_p = pre_close
+                            is_extended = True
+
+                        if pd.isna(close_p): continue
+
+                        prev_close = None
+                        if pd.notna(row.get('close')) and pd.notna(change_abs):
+                            prev_close = row.get('close') - change_abs
+
+                        data = {
+                            'last_price': close_p,
+                            'regular_market_previous_close': prev_close,
+                            'last_volume': row.get('volume', 0),
+                            'year_high': row.get('High.52Week'),
+                            'src': 'tv',
+                            'is_extended': is_extended
+                        }
+                        _api()._set_micro_cache(f"yf_fi_{ticker}", data)
+                        tv_success_codes.add(ticker)
+                        if progress_updater: progress_updater()
+            except Exception as e:
+                logger.debug(f"TV Screener prefetch error: {e}")
+
+        # 2. TV 조회에 실패한 종목들만 yfinance로 Fallback (_YF_LOCK 직렬화라 과도한 스레드풀 불필요)
         remaining_codes = [c for c in codes if c not in tv_success_codes]
         if remaining_codes:
-            def fetch_yf_worker(code):
-                try: _api().get_yf_fast_info(code)
-                except Exception: pass
-                if progress_updater: progress_updater()
-
-            max_w = 5
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=max_w, thread_name_prefix=_pool_prefix("prefetch_yf")) as executor:
-                futures = [executor.submit(fetch_yf_worker, c) for c in remaining_codes]
-                concurrent.futures.wait(futures)
+            for c in remaining_codes:
+                try:
+                    _api().get_yf_fast_info(c)
+                except Exception:
+                    pass
+                if progress_updater:
+                    progress_updater()
     else:
         # WS가 신선한 현재가를 이미 가진 종목은 현재가 REST 예열을 생략(TPS 절감)하기 위한 피드 핸들
         _ws_feed = None
@@ -919,10 +920,16 @@ def start_overview_warmer():
                         if c and c not in seen:
                             seen.add(c); ovs_codes.append(c)
 
-                # 해외: TradingView 일괄(HTTP 1회, TPS 무관) 예열은 저비용이므로 항상 수행
+                # 해외: TV 미설치 시 yfinance 직렬 락 경합을 줄이기 위해 fresh TTL 을 60초로 넓힌다.
                 if ovs_codes:
                     try:
-                        prefetch_multiple_current_prices(ovs_codes, is_overseas=True)
+                        import importlib.util
+                        _has_tv = ("tradingview_screener" in sys.modules
+                                   or importlib.util.find_spec("tradingview_screener") is not None)
+                        prefetch_multiple_current_prices(
+                            ovs_codes, is_overseas=True,
+                            skip_if_fresh_sec=(0 if _has_tv else 60.0),
+                        )
                     except Exception as e:
                         logger.debug(f"[Warm] 해외 예열 오류: {e}")
 
@@ -933,8 +940,11 @@ def start_overview_warmer():
                     _domestic = {"코스피", "코스닥", "코스피200", "코스닥150"}
                     idx_tickers = [tk for nm, tk in _market.ALL_INDICES if nm not in _domestic]
                     if idx_tickers:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as _ex:
-                            list(_ex.map(lambda tk: _api().get_yf_fast_info(tk), idx_tickers))
+                        for tk in idx_tickers:
+                            try:
+                                _api().get_yf_fast_info(tk)
+                            except Exception:
+                                pass
                 except Exception as e:
                     logger.debug(f"[Warm] 지수 예열 오류: {e}")
             except Exception as e:

@@ -271,6 +271,8 @@ def _current_account_type(cano=None, acnt=None):
     구분한다. 외부(앱/HTS) 수동 매수는 메인(수동) 계좌에서 감지되므로 '한투-수동',
     자동매매 전용 계좌면 '한투-자동'으로 라벨링한다. (cano 미지정 시 기존처럼 자동으로 간주)
     """
+    if getattr(config.session, 'is_paper', False):
+        return "가상투자"
     if getattr(config.session, 'is_toss', False):
         return "토스"
     auto_cano = getattr(config.session, 'auto_cano', None)
@@ -623,7 +625,9 @@ def schedule_buy_restriction_cleanup(code, cano, acnt, is_overseas=False,
                     continue
                 # 체결 흔적 없음 + 진행 중 주문 없음 → 미체결(취소/거부)로 판단 → 해제
                 remove_restricted_stock(code, cano=cano, acnt=acnt)
-                logger.info(f"[Restriction] {code} 수동 매수 미체결(취소/거부) 확인 → 계좌({cano}-{acnt}) 제한 해제")
+                from core.session import _mask_account
+                _masked = cano if cano == "PAPER" else _mask_account(cano)
+                logger.info(f"[Restriction] {code} 수동 매수 미체결(취소/거부) 확인 → 계좌({_masked}-{acnt}) 제한 해제")
                 return
             except Exception as e:
                 logger.error(f"수동 매수 제한 정리 검사 중 오류: {e}")

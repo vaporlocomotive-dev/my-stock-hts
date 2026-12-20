@@ -3440,13 +3440,20 @@ WEBCHART_ACTIVE = False
 #  같은 이유로 6566·6665~6669·6697·10080 등도 피한다. 9095 는 차단 목록에 없다.
 WEBCHART_PORT = int(os.getenv("WEBCHART_PORT", "9095"))
 
+def _env_bool(name, default=False):
+    raw = os.getenv(name)
+    if raw is None:
+        return bool(default)
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 # [바인딩] 보안 기본값은 루프백(127.0.0.1) — 인증이 없는 서버이므로 외부 노출은 명시적으로 연다.
 #  헤드리스 파이에서 다른 기기로 붙으려면 WEBCHART_HOST="0.0.0.0" (또는 SSH 터널)을 사용한다.
 WEBCHART_HOST = os.getenv("WEBCHART_HOST", "127.0.0.1")
 
 # [삭제 허용 · 2026-09-17] 갤러리의 ✕ 버튼이 서버의 차트 PNG 를 지운다(썸네일 포함).
 #  보안 기본값은 비활성(False). 쓰려면 WEBCHART_ALLOW_DELETE="1" 로 명시적으로 켠다.
-WEBCHART_ALLOW_DELETE = os.getenv("WEBCHART_ALLOW_DELETE", "0").strip().lower() not in ("0", "false", "no", "off", "")
+WEBCHART_ALLOW_DELETE = _env_bool("WEBCHART_ALLOW_DELETE", False)
 
 # [차트 해상도] 메뉴에서 그리는 분석 차트의 DPI.
 #  [왜 손잡이가 필요한가 · 2026-08-29] 렌더링 순간의 메모리 봉우리가 DPI 의 제곱으로 큰다.
@@ -3809,13 +3816,17 @@ def _log_namer(name):
 
 _SENSITIVE_PATTERNS = [
     # 쿼리스트링 — 인증키·비밀키는 통째로 가린다
-    (re.compile(r'((?:crtfc_key|appkey|appsecret|app_key|app_secret|client_secret|secret|api_key|access_token|token)=)[^&\s"\')]+',
+    (re.compile(r'((?:crtfc_key|appkey|appsecret|app_key|app_secret|client_secret|secret|api_key|x-api-key|access_token|token)=)[^&\s"\')]+',
                 re.IGNORECASE), r'\1***MASKED***'),
     # JSON/dict 본문·헤더 — 인증키·비밀키·토큰은 통째로 가린다
     (re.compile(r'(["\'](?:appkey|appsecret|app_key|app_secret|client_secret|api_key|x-api-key|access_token|secret|authorization)["\']\s*:\s*["\'])([^"\']+)(["\'])',
                 re.IGNORECASE), r'\1***MASKED***\3'),
+    # HTTP 헤더 형태 (X-API-KEY: ...)
+    (re.compile(r'(X-API-KEY\s*[:=]\s*["\']?)[^\s"\',}]+', re.IGNORECASE), r'\1***MASKED***'),
+    # 텔레그램 Bot API URL 내 봇 토큰 (/bot<id>:<secret>/...)
+    (re.compile(r'(/bot)\d+:[A-Za-z0-9_-]+'), r'\1***MASKED***'),
     # Authorization 헤더 값
-    (re.compile(r'(Bearer\s+)[A-Za-z0-9._\-]+'), r'\1***MASKED***'),
+    (re.compile(r'(Bearer\s+)[A-Za-z0-9._\-]+', re.IGNORECASE), r'\1***MASKED***'),
     # 계좌번호 — 쿼리스트링 형태. 뒤 4자리만 남긴다
     (re.compile(r'(CANO=)\d+(\d{4})', re.IGNORECASE), r'\1****\2'),
     # 계좌번호 — JSON/dict 본문 형태
@@ -3824,7 +3835,7 @@ _SENSITIVE_PATTERNS = [
 
 # 정규식을 돌리기 전 값싼 사전 검사(소문자 기준). 라즈베리파이에서 DEBUG 로그를 켜면 이 필터가
 #  모든 레코드를 지나므로, 대다수인 '민감정보 없는 줄'을 문자열 검색으로 먼저 걷어낸다.
-_SENSITIVE_HINTS = ("crtfc_key", "cano", "accountno", "bearer ", "appkey", "appsecret",
+_SENSITIVE_HINTS = ("crtfc_key", "cano", "accountno", "bearer ", "/bot", "appkey", "appsecret",
                     "app_key", "app_secret", "client_secret", "api_key", "x-api-key",
                     "access_token", "authorization", "token=", "secret=")
 
@@ -3853,12 +3864,26 @@ class SensitiveDataFilter(logging.Filter):
     def filter(self, record):
         try:
             msg = record.getMessage()
+            masked = mask_sensitive(msg)
+            if masked != msg:
+                record.msg = masked
+                record.args = ()
         except Exception:
-            return True
-        masked = mask_sensitive(msg)
-        if masked != msg:
-            record.msg = masked
-            record.args = ()
+            pass
+        try:
+            if record.exc_text:
+                masked_tb = mask_sensitive(record.exc_text)
+                if masked_tb != record.exc_text:
+                    record.exc_text = masked_tb
+            elif record.exc_info:
+                import traceback as _tb
+                raw_tb = "".join(_tb.format_exception(*record.exc_info)).rstrip("\n")
+                masked_tb = mask_sensitive(raw_tb)
+                if masked_tb != raw_tb:
+                    record.exc_text = masked_tb
+                    record.exc_info = None
+        except Exception:
+            pass
         return True
 
 

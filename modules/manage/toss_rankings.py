@@ -33,11 +33,14 @@ _DEPTH_LABEL = {0: "대", 1: "중", 2: "소"}
 def available():
     """이 화면을 쓸 수 있는 모드인가(메뉴 회색 판단용).
 
-    토스 모드는 토스 순위 API, 한투 시세 키가 있는 모드(2 실전 · 1 가상투자는 VIRT 키를 real 슬롯에
-    넣는다)는 한투판(kis_rankings)을 쓴다. 키가 없으면 어느 쪽도 부를 수 없다.
+    토스 실전 모드는 토스 순위 API(가상투자 PAPER_MARKET_DATA=toss 는 실계좌 경로 차단으로 제외),
+    한투 시세 키가 있는 모드(2 실전 · 1 가상투자는 VIRT 키를 real 슬롯에 넣는다)는
+    한투판(kis_rankings)을 쓴다. 키가 없으면 어느 쪽도 부를 수 없다.
     """
     s = config.session
-    return bool(getattr(s, 'is_toss', False) or getattr(s, 'real_app_key', ''))
+    if getattr(s, 'is_toss', False):
+        return not getattr(s, 'is_paper', False)
+    return bool(getattr(s, 'real_app_key', ''))
 
 
 def _num(v):

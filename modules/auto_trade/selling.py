@@ -345,16 +345,19 @@ class TraderSellingMixin:
         캐시가 적재되지 않았으면 여기서 한 번 더 읽는다 — 기동 때의 DB 실패가 세션
         내내 굳지 않게 한다([[unknown-vs-empty]] · '실패를 캐시에 굳힌다').
         """
-        if not getattr(self, 'half_tp_cache_loaded', False):
-            try:
-                self.half_tp_cache = db_manager.db.get_all_half_tp()
-                self.half_tp_cache_loaded = True
-                self.log("[반익절] 이력을 다시 읽었습니다.")
-            except Exception as e:
-                logger.warning(f"[반익절] {code} 이력을 읽지 못해 '이미 반익절함'으로 "
-                               f"다룹니다(중복 매도 방지): {e}")
-                return True
-        return code in self.half_tp_cache
+        with self._lock:
+            if not getattr(self, 'half_tp_cache_loaded', False):
+                try:
+                    loaded = db_manager.db.get_all_half_tp()
+                    self.half_tp_cache.clear()
+                    self.half_tp_cache.update(loaded)
+                    self.half_tp_cache_loaded = True
+                    self.log("[반익절] 이력을 다시 읽었습니다.")
+                except Exception as e:
+                    logger.warning(f"[반익절] {code} 이력을 읽지 못해 '이미 반익절함'으로 "
+                                   f"다룹니다(중복 매도 방지): {e}")
+                    return True
+            return code in self.half_tp_cache
 
     def _cached_anchor(self, code):
         """기록된 트레일링 앵커(최고가). 캐시에 없으면 DB에서 읽어 채운다. 없으면 0.0.
@@ -560,10 +563,16 @@ class TraderSellingMixin:
                 return
 
             self.log("[장마감] 청산 신호 점검 (주문 없음 · 알림 전용)")
-            rules = _enrich_rules_with_weights(db_manager.db.get_all_stock_strategies())
+            try:
+                rules = _enrich_rules_with_weights(db_manager.db.get_all_stock_strategies(strict=True))
+            except TypeError:
+                rules = _enrich_rules_with_weights(db_manager.db.get_all_stock_strategies())
+            except Exception as _re:
+                logger.warning(f"[장마감 청산 신호 스캔] 개별 룰 DB 조회 실패 — None 전파: {_re}")
+                rules = None
             self._check_sell_conditions(
                 holdings, is_market_open=False,
-                rules_map={r['code']: r for r in rules},
+                rules_map=({r['code']: r for r in rules} if rules is not None else None),
                 restricted_stocks=get_restricted_stocks(*_get_trade_account()))
             #  [표식은 끝난 뒤 · 2026-09-07] 종전에는 잔고 조회 **전에** 찍었다. 그래서
             #   조회가 실패하거나 판정이 도중에 던지면 그 거래일의 마감 후 점검이 통째로
@@ -1075,7 +1084,7 @@ class TraderSellingMixin:
                     ref_price = 0.0
                 #  [2026-09-14] 실거래는 총차익·가상투자는 순손익 — 정책은 trading_cost.realized_profit 하나.
                 est_profit, est_rate, est_cost = trading_cost.realized_profit(
-                    sell_buy_price, ref_price, target_sell_qty)
+                    sell_buy_price, ref_price, target_sell_qty, is_etf=is_domestic_etf)
                 if sell_buy_price <= 0:      # 매입가를 못 구하면 종전 값으로 폴백
                     #  [Fix 2026-09-06] 종전에는 api.safe_int(item.get('evlu_pfls_amt')) 였다. KIS 는 값이
                     #   없을 때 키를 주고 **빈 문자열**을 담으므로 int('') 가 ValueError 를 낸다.
@@ -1111,8 +1120,9 @@ class TraderSellingMixin:
                     self.trade_records.append(record)
                     
                     # [Fix: Point 2] 반익절 캐시 DB 동기화
-                    if sell_ratio < 1.0: 
-                        self.half_tp_cache.add(code)
+                    if sell_ratio < 1.0:
+                        with self._lock:
+                            self.half_tp_cache.add(code)
                         db_manager.db.insert_half_tp(code)
                     else:
                         target_cano = config.session.auto_cano

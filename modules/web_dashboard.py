@@ -325,9 +325,9 @@ _ICON_ROUTES = {
 def _delete_target_name(raw_path):
     """'/<name>.png' → 'name.png'. 규약 밖이면 None. URL 인코딩을 풀고 파일명 하나만 남긴다."""
     name = unquote(urlsplit(raw_path).path.lstrip("/"))
-    if not name or name != os.path.basename(name) or "/" in name or "\\" in name:
+    if not name or "\x00" in name or name != os.path.basename(name) or "/" in name or "\\" in name:
         return None
-    if name in (".", "..") or not name.lower().endswith(".png"):
+    if name in (".", "..") or len(name) <= 4 or not name.lower().endswith(".png"):
         return None
     return name
 
@@ -1276,13 +1276,21 @@ def _write_index_atomic(index_path, html_content):
     이 함수를 부르는 쪽은 '차트를 다 그린 뒤'라 여기서 예외가 오르면 차트 생성이
     실패한 것처럼 보인다.
     """
-    tmp = f"{index_path}.tmp"
+    tmp = f"{index_path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, 'w', encoding='utf-8') as fp:
             fp.write(html_content)
             fp.flush()
             os.fsync(fp.fileno())
-        os.replace(tmp, index_path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, index_path)
+                break
+            except PermissionError as e:
+                if getattr(e, "winerror", None) in (5, 32) and attempt < 4:
+                    time.sleep(0.05)
+                    continue
+                raise
     except OSError as e:
         logger.warning(f"[webchart] 갤러리 인덱스 저장 실패({index_path}): {e}")
         try:

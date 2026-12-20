@@ -327,3 +327,50 @@ def test_prepare_market_filter_off(monkeypatch):
         assert backtest.prepare_market_filter('005930', is_overseas=False, days=30) is None
     mock_fetch.assert_not_called()
     assert backtest._MARKET_FILTER_STATE['dates'] is None
+
+
+@patch('modules.backtest.calculate_daily_status')
+def test_overseas_buy_and_pyramid_respect_overseas_fee_rate(mock_calc_status, monkeypatch):
+    """해외 전액 매수 및 피라미딩 수량 계산이 OVERSEAS_BUY_FEE_RATE 를 반영해 잔고 음수를 막아야 한다."""
+    monkeypatch.setattr(config, 'SLIPPAGE_RATE', 0.001, raising=False)
+    monkeypatch.setattr(config, 'SYSTEM_RISK_PER_TRADE', 0.0, raising=False)
+    monkeypatch.setattr(config, 'USE_VOLATILITY_TARGETING', False, raising=False)
+
+    # 1) 초기 매수: 10주 * 100.1 * (1 + BUY_FEE_RATE) 자금만 있으면 해외 수수료(0.0025)로는 9주만 매수 가능해야 함
+    df_init = _make_bt_df([100.0, 95.0])
+    mock_calc_status.side_effect = [
+        (9.0, 9.0, True, "매수", "강세"),
+        (0.0, 0.0, False, "매도", "이탈"),
+    ]
+    budget = 100.1 * 10 * (1 + config.BUY_FEE_RATE)
+    with patch.dict(config.SELL_STRATEGY, _TF_SELL), \
+         patch.dict(config.ANALYSIS_THRESHOLDS, _PYR_OFF):
+        res_init = backtest.simulate_strategy(
+            sim_df=df_init, prev_row_init=None, initial_capital=budget,
+            buy_score_limit=8.0, buy_rsi_limit=70.0, is_overseas=True,
+        )
+    assert res_init["trades"]
+    assert all(t["balance"] >= 0 for t in res_init["trades"]), res_init["trades"]
+    assert res_init["trades"][0]["qty"] == 9
+
+    # 2) 피라미딩: 1차 20주@50 매수 후 남은 잔고가 10주 * 100 * (1 + BUY_FEE_RATE) 일 때 증액 수량은 9주여야 함
+    monkeypatch.setattr(config, 'SLIPPAGE_RATE', 0.0, raising=False)
+    monkeypatch.setattr(config, 'SYSTEM_RISK_PER_TRADE', 10.0, raising=False)
+    df_pyr = _make_bt_df([50.0, 100.0, 95.0], highs=[50.0, 100.0, 95.0])
+    mock_calc_status.side_effect = [
+        (9.0, 9.0, True, "매수", "강세"),
+        (9.0, 9.0, True, "매수", "강세"),
+        (0.0, 0.0, False, "매도", "이탈"),
+    ]
+    init_pyr = 50.0 * 20 * (1 + config.OVERSEAS_BUY_FEE_RATE) + 100.0 * 10 * (1 + config.BUY_FEE_RATE)
+    with patch.dict(config.RISK_SCALING_PARAMS, {"GAP_RISK_BUFFER": 1.0}), \
+         patch.dict(config.SELL_STRATEGY, {**_TF_SELL, "USE_ATR_STOP": False, "STOP_LOSS_RATE": -19.5}), \
+         patch.dict(config.ANALYSIS_THRESHOLDS, _PYR_ON):
+        res_pyr = backtest.simulate_strategy(
+            sim_df=df_pyr, prev_row_init=None, initial_capital=init_pyr,
+            buy_score_limit=8.0, buy_rsi_limit=70.0, is_overseas=True,
+            ts_activation_rate=500.0,
+        )
+    assert all(t["balance"] >= 0 for t in res_pyr["trades"]), res_pyr["trades"]
+    pyr_buys = [t for t in res_pyr["trades"] if t["type"].startswith("매수(피라미딩")]
+    assert len(pyr_buys) == 1 and pyr_buys[0]["qty"] == 9

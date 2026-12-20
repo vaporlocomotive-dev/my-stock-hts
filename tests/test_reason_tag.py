@@ -52,8 +52,10 @@ def test_telegram_cmd_curate(mock_send_reply, mock_submit):
 @patch('modules.telegram_bot.TelegramCommander._send_reply')
 def test_telegram_cmd_scan(mock_send_reply, mock_submit):
     """TelegramBot: /scan 명령어 (트레이딩뷰 스크리너) 테스트"""
-    cmd = TelegramCommander()
-    cmd._cmd_scan([])
+    from unittest.mock import MagicMock
+    with patch.dict('sys.modules', {'tradingview_screener': MagicMock()}):
+        cmd = TelegramCommander()
+        cmd._cmd_scan([])
     mock_send_reply.assert_called_with("⏳ [TradingView Screener] 시장을 스캔 중입니다. 잠시만 기다려주세요...")
     mock_submit.assert_called_once()
 

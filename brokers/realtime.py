@@ -1303,7 +1303,8 @@ def get_feed():
     with _feed_lock:
         if _feed is None:
             if getattr(config.session, 'is_toss', False):
-                _feed = TossWsFeed()
+                # 토스 WebSocket 피드는 실계좌 주문 채널을 함께 구독한다.
+                _feed = TossPollingFeed() if getattr(config.session, 'is_paper', False) else TossWsFeed()
             else:
                 _feed = KisRealtimeFeed()
         return _feed

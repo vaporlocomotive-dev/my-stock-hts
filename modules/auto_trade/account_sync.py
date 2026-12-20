@@ -668,7 +668,7 @@ class TraderAccountSyncMixin:
                     #  '가짜 입금' 자동 감지 및 손실률 왜곡을 유발한다.)
                     # 조회 실패 시 보정값을 신뢰할 수 없으므로, 이번 주기의 입금 자동 감지는 건너뛴다.
                     toss_cash_reliable = True
-                    if config.session.is_toss and current_total > 0:
+                    if config.session.is_toss and not config.session.is_paper and current_total > 0:
                         try:
                             reserved_buy_cash = self._get_toss_open_buy_reserved(target_cano, acnt_cd)
                             if reserved_buy_cash > 0:
@@ -781,10 +781,16 @@ class TraderAccountSyncMixin:
                             if config.session.auto_cano:
                                 target_account = f"{config.session.auto_cano}-{config.session.auto_acnt_prdt_cd}"
                                 
-                            today_trades = db_manager.db.get_trades(
-                                start_date=today_str, end_date=today_str, 
-                                is_sim=False, account=target_account
-                            )
+                            try:
+                                today_trades = db_manager.db.get_trades(
+                                    start_date=today_str, end_date=today_str,
+                                    is_sim=False, account=target_account, strict=True
+                                )
+                            except TypeError:
+                                today_trades = db_manager.db.get_trades(
+                                    start_date=today_str, end_date=today_str,
+                                    is_sim=False, account=target_account
+                                )
                             
                             today_trades_parsed = []
                             for r in reversed(today_trades):

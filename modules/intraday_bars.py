@@ -54,7 +54,10 @@ def _tv():
 
 def fetch(code, interval="60m", n_bars=5000, retries=3, pause=3.0):
     """TradingView에서 분봉을 받아온다. 실패하면 None."""
-    from tvDatafeed import Interval
+    try:
+        from tvDatafeed import Interval
+    except Exception:
+        return None
     iv = getattr(Interval, INTERVALS[interval])
     tv = _tv()
     if tv is None:

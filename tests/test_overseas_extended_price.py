@@ -226,8 +226,12 @@ class TestTossOverseasFundamentals:
     """mode 3(토스): 해외 PER/PBR/상장주수를 TradingView 스캐너로 보강."""
 
     def _run(self, df):
-        import pandas as pd
-        with patch('tradingview_screener.Query', lambda *a, **k: _FakeQuery(df)):
+        from types import SimpleNamespace
+        fake_tvs = SimpleNamespace(
+            Query=lambda *a, **k: _FakeQuery(df),
+            Column=lambda name: name,
+        )
+        with patch.dict('sys.modules', {'tradingview_screener': fake_tvs}):
             return api._tv_overseas_fundamentals('TST')
 
     def test_stock_per_pbr(self):
@@ -298,7 +302,13 @@ class TestTossOverseasFundamentals:
 
     def test_query_error_returns_empty(self):
         """스캐너 예외 시 빈 dict(폴백)"""
-        with patch('tradingview_screener.Query', side_effect=RuntimeError("boom")):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        fake_tvs = SimpleNamespace(
+            Query=MagicMock(side_effect=RuntimeError("boom")),
+            Column=lambda name: name,
+        )
+        with patch.dict('sys.modules', {'tradingview_screener': fake_tvs}):
             assert api._tv_overseas_fundamentals('TST') == {}
 
     def test_detail_path_uses_tv_in_toss(self):

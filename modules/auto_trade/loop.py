@@ -44,6 +44,35 @@ from modules.auto_trade.common import (_enrich_rules_with_weights, _get_trade_ac
 
 console = config.console
 
+if os.name == "nt":
+    import ctypes as _ctypes
+    from ctypes import wintypes as _wintypes
+
+    class _WinPMC(_ctypes.Structure):
+        _fields_ = [
+            ("cb", _wintypes.DWORD),
+            ("PageFaultCount", _wintypes.DWORD),
+            ("PeakWorkingSetSize", _ctypes.c_size_t),
+            ("WorkingSetSize", _ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", _ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", _ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", _ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", _ctypes.c_size_t),
+            ("PagefileUsage", _ctypes.c_size_t),
+            ("PeakPagefileUsage", _ctypes.c_size_t),
+        ]
+
+    _WIN_K32 = _ctypes.WinDLL("kernel32")
+    _WIN_K32.GetCurrentProcess.restype = _wintypes.HANDLE
+    _WIN_K32.K32GetProcessMemoryInfo.argtypes = [
+        _wintypes.HANDLE, _ctypes.POINTER(_WinPMC), _wintypes.DWORD
+    ]
+    _WIN_K32.K32GetProcessMemoryInfo.restype = _wintypes.BOOL
+else:
+    _ctypes = None
+    _WinPMC = None
+    _WIN_K32 = None
+
 #  트레이더 로그와 같은 이름 — 주 루프가 남기는 로그도 'modules.auto_trade.trader' 로 모인다.
 logger = logging.getLogger("modules.auto_trade.trader")
 
@@ -241,6 +270,15 @@ class TraderLoopMixin:
         [주의] 프로세스 수명 기준이므로 재기동하면 0부터 다시 쌓인다 — 갓 띄운 직후의
         피크는 아직 아무것도 말해 주지 않는다. 하루 장을 다 돈 뒤의 값이라야 근거가 된다.
         """
+        if os.name == "nt":
+            try:
+                pmc = _WinPMC()
+                pmc.cb = _ctypes.sizeof(_WinPMC)
+                if _WIN_K32.K32GetProcessMemoryInfo(_WIN_K32.GetCurrentProcess(), _ctypes.byref(pmc), pmc.cb):
+                    return pmc.PeakWorkingSetSize / (1024 ** 2)
+                return 0.0
+            except Exception:
+                return 0.0
         try:
             import resource
             usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -335,7 +373,15 @@ class TraderLoopMixin:
                             #   말한다. 파이(가상)와 맥북(실전)을 함께 돌리는 운용에서
                             #   로그가 계좌 성격을 거짓말하면 장애 때 실계좌부터 뒤지게 된다.
                             acc_type = "한투증권(자동)"
-                        self.log(f"운용 계좌: {display_cano} [{acc_type}]")
+                        from core.session import _mask_account
+                        if display_cano == "PAPER":
+                            masked_display = display_cano
+                        elif "-" in display_cano and not config.session.is_toss:
+                            _c, _a = display_cano.split("-", 1)
+                            masked_display = f"{_mask_account(_c)}-{_a}"
+                        else:
+                            masked_display = _mask_account(display_cano)
+                        self.log(f"운용 계좌: {masked_display} [{acc_type}]")
                     
                     
                     # [추가] 날짜 변경 감지 및 당일 기준 자산 재설정 (무중단 24시간 운용 지원)
@@ -571,8 +617,16 @@ class TraderLoopMixin:
 
                         # [최적화] 개별 룰(DB)·트레이딩 제한 종목(파일)을 주기당 1회만 로드해
                         #  매도/매수 검사에 공유 (기존: 각 검사가 개별 로드 → DB 연결·파일 I/O 2회씩)
-                        _cycle_rules = _enrich_rules_with_weights(db_manager.db.get_all_stock_strategies())
-                        _cycle_rules_map = {r['code']: r for r in _cycle_rules}
+                        try:
+                            _cycle_rules = _enrich_rules_with_weights(
+                                db_manager.db.get_all_stock_strategies(strict=True))
+                        except TypeError:
+                            _cycle_rules = _enrich_rules_with_weights(
+                                db_manager.db.get_all_stock_strategies())
+                        except Exception as _re:
+                            logger.warning(f"[AutoTrade] 개별 룰 DB 조회 실패 — 빈 룰 대신 None 전파: {_re}")
+                            _cycle_rules = None
+                        _cycle_rules_map = {r['code']: r for r in _cycle_rules} if _cycle_rules is not None else None
                         _cycle_cano, _cycle_acnt = _get_trade_account()
                         _cycle_restricted = get_restricted_stocks(_cycle_cano, _cycle_acnt)
 

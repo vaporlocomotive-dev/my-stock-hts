@@ -821,7 +821,9 @@ class ReservedOrderMonitor:
             if qty_note:
                 reason = f"{reason} · {qty_note}"
 
-        db_manager.db.update_reserved_order_status(order['id'], 'PROCESSING')
+        if db_manager.db.update_reserved_order_status(order['id'], 'PROCESSING', expected_status='PENDING') is False:
+            logger.info(f"[Reserve] 예약 주문 {order['id']} 이미 취소/처리됨 — 발주 건너뜀")
+            return
         # [좀비 방지] 여기부터 발주 결과 확정까지 사이에 예외가 나면 예약이 PROCESSING에
         #  갇힌다. 감시 루프는 PENDING 만 조회하므로 그 예약은 **다시는 돌아오지 않고**,
         #  PROCESSING 을 읽는 코드가 어디에도 없어 화면에도 안 뜬다. 예약은 대개 손절·익절

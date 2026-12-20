@@ -1376,10 +1376,10 @@ def _display_account_targets():
     '한투증권 (수동)'으로 두 번 찍혔다(실측 2026-08-26).
     """
     s = config.session
-    if s.is_toss:
-        return [(s.cano, s.acnt_prdt_cd, "토스증권")]
     if getattr(s, 'is_paper', False):
         return [(s.cano, s.acnt_prdt_cd, "가상투자")]
+    if s.is_toss:
+        return [(s.cano, s.acnt_prdt_cd, "토스증권")]
 
     # 한투 실전 — 자동매매 계좌가 따로 있을 때만 수동/자동으로 가른다.
     has_auto = bool(s.auto_cano and s.auto_acnt_prdt_cd and
@@ -2239,7 +2239,9 @@ def view_trade_history():
     #        [용어 통일] 계좌종류 라벨을 제한종목 화면과 동일하게
     #        (모의 / 토스 / 한투-수동 / 한투-자동)으로 표기한다.
     expected_sections = []  # (category, display_acc, acc_norm)
-    if getattr(config.session, 'is_toss', False):
+    if getattr(config.session, 'is_paper', False):
+        expected_sections.append(("가상투자", current_main_acc, current_main_acc.rstrip('-')))
+    elif getattr(config.session, 'is_toss', False):
         expected_sections.append(("토스", current_main_acc, current_main_acc.rstrip('-')))
     else:
         expected_sections.append(("한투-수동", current_main_acc, current_main_acc.rstrip('-')))
@@ -2258,7 +2260,9 @@ def view_trade_history():
             continue
 
         acc = disp_acc  # 제목 표시용 (아래 rstrip 처리)
-        logger.debug(f"[HISTORY_DEBUG] 테이블 생성 및 출력: {cat} {acc} ({len(t_list)}건)")
+        from core.session import _mask_account
+        _masked_acc = acc if acc.rstrip('-') == "PAPER" else _mask_account(acc)
+        logger.debug(f"[HISTORY_DEBUG] 테이블 생성 및 출력: {cat} {_masked_acc} ({len(t_list)}건)")
 
         # 테이블 생성 (제목에 계좌번호 포함, 끝의 '-'는 제거하여 표시)
         table_title = f"\n[{cat}] 거래 히스토리 (계좌: {acc.rstrip('-')}) - {len(t_list)}건"

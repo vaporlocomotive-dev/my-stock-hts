@@ -853,11 +853,11 @@ def run_portfolio(dfs, status, dates, initial_capital=10_000_000, slots=4,
     stop_px_today = {}          # {code: 그날 마지막 손절 체결가} — reentry_block 전용
     reentry_blocked = 0         # 게이트가 실제로 막은 진입 횟수(빈도부터 센다)
 
-    _etf_code_set = set(etf_codes) if etf_codes else set()
+    _etf_code_set = {str(c) for c in etf_codes} if etf_codes is not None else None
 
     def _is_etf_code(c):
-        if _etf_code_set:
-            return c in _etf_code_set
+        if _etf_code_set is not None:
+            return str(c) in _etf_code_set
         try:
             import api as _api_mod
             return bool(_api_mod.is_domestic_etf_etn(c, ""))
@@ -1854,7 +1854,7 @@ SURVIVORSHIP_NOTE = ("※ 생존 편향: 지금 관심종목에 남아 있는 �
                      "수익 약 3배). 설정끼리 비교하는 용도로 읽고, 기대 수익으로 읽지 마세요.")
 
 
-def benchmark_rows(dfs, dates):
+def benchmark_rows(dfs, dates, etf_codes=None):
     """백테스트와 같은 기간의 대조군 — [(이름, 수익%|None, MDD%|None)].
 
     같은 종목 동일가중 단순 보유(왕복 비용 차감)와 코스피·코스닥. 지수는 KRX Open API 저장소가
@@ -1864,7 +1864,16 @@ def benchmark_rows(dfs, dates):
     if not dfs or not dates:
         return []
     d0, d1 = str(dates[0]), str(dates[-1])
-    rows = [("같은 종목 단순 보유", *benchmark.buy_hold(list(dfs.values()), d0, d1, dates))]
+    if etf_codes is not None:
+        etf_set = {str(c) for c in etf_codes}
+        etf_flags = [str(c) in etf_set for c in dfs]
+    else:
+        try:
+            import api as _api
+            etf_flags = [bool(_api.is_domestic_etf_etn(c, "")) for c in dfs]
+        except Exception:
+            etf_flags = [False] * len(dfs)
+    rows = [("같은 종목 단순 보유", *benchmark.buy_hold(list(dfs.values()), d0, d1, dates, is_etf=etf_flags))]
     for name in ("코스피", "코스닥"):
         try:
             ret, mdd = benchmark.index_return(name, d0, d1)
@@ -1875,9 +1884,9 @@ def benchmark_rows(dfs, dates):
     return rows
 
 
-def print_benchmark(dfs, dates):
+def print_benchmark(dfs, dates, etf_codes=None):
     """결과표 아래에 대조군 표와 생존 편향 안내를 붙인다. 절대 수익만 보면 지수·보유 대비 위치를 모른다."""
-    rows = benchmark_rows(dfs, dates)
+    rows = benchmark_rows(dfs, dates, etf_codes=etf_codes)
     if rows:
         t = Table(title=f"같은 기간 대조군 ({dates[0]}~{dates[-1]})", box=box.HORIZONTALS,
                   header_style="dim", border_style="dim")
@@ -2034,12 +2043,19 @@ def run_portfolio_backtest():
         table.add_column("증액", justify="right")
         table.add_column("평균 슬롯", justify="right")
 
+        try:
+            import api as _api_mod
+            etf_codes = {c for c, n in targets if _api_mod.is_domestic_etf_etn(c, n)}
+        except Exception:
+            etf_codes = None
+
         for slots in slot_list:
             for pyr in pyr_list:
                 extra = ({"intraday_bars": bars, "intraday_status": status_bars,
                           "intraday_entry": True} if use_bars else {})
                 res = run_portfolio(dfs, status, dates, initial_capital=initial, slots=slots,
-                                    pyramiding_max=pyr, market_filter_dates=mf_dates, **extra)
+                                    pyramiding_max=pyr, market_filter_dates=mf_dates,
+                                    etf_codes=etf_codes, **extra)
                 n_sell = len(res["sells"])
                 win_rate = res["win"] / n_sell * 100 if n_sell else 0.0
                 ret_color = "red" if res["total_return"] > 0 else "blue"
@@ -2064,7 +2080,7 @@ def run_portfolio_backtest():
         _rs_note = backtest.live_risk_scaling_note()
         if _rs_note:
             config.console.print(f"[dim]{_rs_note}[/dim]")
-        print_benchmark(dfs, dates)
+        print_benchmark(dfs, dates, etf_codes=etf_codes)
         if use_bars:
             same_day = sum(1 for r in [res] for t in r["trades"] if t.get("nth_today", 1) >= 2)
             config.console.print(f"[dim]※ 장중 스캔 모드 결과입니다(실매매와 같은 체결 시점). "

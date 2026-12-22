@@ -63,9 +63,9 @@ def us_day_quote_no_trades(excd, output):
 #  거래소를 모르는 종목은 후보를 순회하며 탐색하는데, 6개를 다 돌면 같은 거래소를 두 번씩
 #  묻는 셈이라 최악 탐색 시간만 2배가 된다(모의투자 2 TPS에서는 그대로 체감 지연이 된다).
 US_EXCD_CANONICAL = {
-    "NAS": "NAS", "NASD": "NAS", "BAQ": "NAS",
+    "NAS": "NAS", "NASD": "NAS", "BAQ": "NAS", "NASDAQ": "NAS",
     "NYS": "NYS", "NYSE": "NYS", "BAY": "NYS",
-    "AMS": "AMS", "AMEX": "AMS", "BAA": "AMS",
+    "AMS": "AMS", "AMEX": "AMS", "BAA": "AMS", "ARCA": "AMS", "PCX": "AMS",
 }
 # 시세 조회 시 순회할 거래소(중복 없는 표준 코드)
 US_EXCD_PROBE_ORDER = ("NAS", "NYS", "AMS")

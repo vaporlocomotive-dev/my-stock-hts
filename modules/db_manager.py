@@ -1032,7 +1032,7 @@ class DBManager:
                             self._requeue_journal_after_update(cursor, odno, where_status, on_date)
 
                         conn.commit()
-                    break
+                    return True
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)
@@ -1043,10 +1043,10 @@ class DBManager:
                     #   실제로 이 침묵이 개발 중 한 번 물었다 — 내부 호출이 TypeError 를
                     #   내는 바람에 UPDATE 가 커밋 전에 끊겼는데 아무 흔적도 없었다.
                     self._note_write_failure("거래내역 갱신", str(odno), e)
-                    break
+                    return False
                 except Exception as e:
                     self._note_write_failure("거래내역 갱신", str(odno), e)
-                    break
+                    return False
     
     def check_trade_exists(self, odno, order_status, on_date=None):
         """특정 주문번호와 상태를 가진 거래 내역 존재 여부 확인.

@@ -76,6 +76,8 @@ CORE_TESTS = (
     "tests/test_webchart_reorder_delete.py",
     # 회귀 가드 (계좌 마스킹·국내 ETF 세제/호가 파리티·buy_price<=0 prev_row)
     "tests/test_round6_bugfixes.py",
+    # 회귀 가드 (마스킹 보강·토스 거래소 정규화/폴백·벤치마크 ETF 세제·파일럿 ro 조회)
+    "tests/test_round7_bugfixes.py",
 )
 
 

@@ -1099,9 +1099,14 @@ class ConclusionMonitor:
                                                 odno, price=fill_price,
                                                 on_date=_odno_scope_date(item, trade_time_str))
                                     else:
-                                        _p_amt, _p_rate, _p_cost = _recalc_realized(
-                                            origin_trade, fill_price, tot_ccld_qty,
-                                            is_overseas_trade, None, None)
+                                        if origin_trade and api.safe_float(origin_trade.get('buy_price'), default=0.0) > 0:
+                                            _p_amt, _p_rate, _p_cost = _recalc_realized(
+                                                origin_trade, fill_price, tot_ccld_qty,
+                                                is_overseas_trade, None, None)
+                                        elif _bp > 0:
+                                            _p_amt, _p_rate, _p_cost = profit_amt, profit_rate, _cost_amt
+                                        else:
+                                            _p_amt, _p_rate, _p_cost = None, None, None
                                         if db_manager.db.update_trade(odno, qty=tot_ccld_qty, price=fill_price,
                                                                       profit_amt=_p_amt, profit_rate=_p_rate,
                                                                       cost_amt=_p_cost,

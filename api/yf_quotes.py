@@ -356,14 +356,16 @@ def get_yf_fast_info(code, ttl=60.0, tv_only=False):
             prev_close = getattr(fi, 'previous_close', None)
 
         last_price = getattr(fi, 'last_price', None)
-        if last_price is None or pd.isna(last_price):
+        if last_price is None or pd.isna(last_price) or float(last_price) <= 0:
             raise ValueError("fast_info last_price 없음")
 
+        _vol = getattr(fi, 'last_volume', 0)
+        _yhi = getattr(fi, 'year_high', None)
         data = {
-            'last_price': last_price,
+            'last_price': float(last_price),
             'regular_market_previous_close': prev_close,
-            'last_volume': getattr(fi, 'last_volume', 0),
-            'year_high': getattr(fi, 'year_high', None),
+            'last_volume': 0 if _vol is None or pd.isna(_vol) else _vol,
+            'year_high': None if _yhi is None or pd.isna(_yhi) else _yhi,
             'src': 'yf',           # [추가] yfinance fast_info는 정규장가만 제공 (장외 시세 병합에 사용 금지)
             'is_extended': False
         }

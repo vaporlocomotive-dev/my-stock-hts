@@ -914,6 +914,8 @@ def _toss_daily_chart_with_tv_fallback(code, is_overseas):
             yf_df = yf_df.loc[:, ~yf_df.columns.duplicated()].copy()
             if 'date' not in yf_df.columns and 'datetime' in yf_df.columns:
                 yf_df = yf_df.rename(columns={'datetime': 'date'})
+            elif 'date' not in yf_df.columns and 'index' in yf_df.columns:
+                yf_df = yf_df.rename(columns={'index': 'date'})
             if 'date' in yf_df.columns:
                 for col in ('open', 'high', 'low', 'close', 'volume'):
                     if col not in yf_df.columns:
@@ -922,7 +924,10 @@ def _toss_daily_chart_with_tv_fallback(code, is_overseas):
                 yf_df['date'] = yf_df['date'].apply(
                     lambda x: x.strftime('%Y%m%d') if hasattr(x, 'strftime') else str(x).replace('-', '')[:8]
                 )
-                yf_df = yf_df.sort_values('date', ascending=True).reset_index(drop=True)
+                yf_df = (yf_df.dropna(subset=['close'])
+                         .sort_values('date', ascending=True, kind='mergesort')
+                         .drop_duplicates(subset=['date'], keep='last')
+                         .reset_index(drop=True))
                 yf_df.attrs['source'] = 'YFINANCE'
                 if len(yf_df) > have:
                     return yf_df
@@ -2033,6 +2038,8 @@ def _toss_revise_cancel(market, action, org_no, code, qty, price, ord_dvsn):
                             mod_qty = rem
                     except toss_api.TossApiError as e:
                         logger.debug(f"[Toss] 정정 잔량 조회 실패({org_no}): {e}")
+                if not mod_qty:
+                    return {'rt_cd': '1', 'msg_cd': 'QTY_UNKNOWN', 'msg1': '정정할 잔여 수량을 조회하지 못했습니다.'}
             r = toss_api.modify_order(
                 org_no, order_type=order_type,
                 quantity=mod_qty, price=(None if is_market else price),

@@ -102,11 +102,26 @@ class SessionManager:
         #   24시간 구동되는 파이에서는 반드시 도달한다(토큰 수명 24시간).
         self.real_token_expired = ""
         self.auto_token_expired = ""
+        #  메모리 토큰을 발급한 앱키의 지문. 파일 캐시(_check_token_validity)와
+        #   같은 기준으로 메모리 경로도 앱키 교체·모드 전환 뒤 남의 토큰을 거부한다.
+        self.real_token_app_key_fp = None
+        self.auto_token_app_key_fp = None
 
         self.stock_data = {}
         self.exchange_cache = {}
 
+    def _clear_memory_tokens(self):
+        """메모리 토큰 캐시를 비운다(새 기동/모드 전환). 디스크 캐시는 앱키 지문으로 걸러진다."""
+        self.real_access_token = self.auto_access_token = ""
+        self.real_token_expired = self.auto_token_expired = ""
+        self.real_token_app_key_fp = None
+        self.auto_token_app_key_fp = None
+
     def initialize(self, mode=None):
+        #  같은 프로세스에서 initialize 를 다시 부르면 이전 모드의 메모리 토큰이
+        #  남아 새 모드의 get_valid_token 이 그대로 집어 갔다 — 먼저 비운다.
+        self._clear_memory_tokens()
+
         # [추가] 계좌번호 파싱 헬퍼 (XXXX-XX 형식 지원)
         def parse_acc(acc_str):
             if not acc_str: return "", ""
@@ -508,10 +523,18 @@ class SessionManager:
             if token:
                 expired_str = (self.real_token_expired if key == "REAL"
                                else self.auto_token_expired)
-                if self._memory_token_alive(expired_str):
+                stored_fp = (self.real_token_app_key_fp if key == "REAL"
+                             else self.auto_token_app_key_fp)
+                expected_fp = self._app_key_fingerprint(self._token_app_key(key))
+                if stored_fp != expected_fp:
+                    #  앱키가 바뀌었다(모드 전환·키 교체) — 파일 경로와 같은 기준으로
+                    #  남의 앱키가 발급한 메모리 토큰을 거부한다.
+                    self._update_memory_token(key, "", "")
+                elif self._memory_token_alive(expired_str):
                     return token
-                #  만료됐다 — 파일 캐시(다른 프로세스가 갱신했을 수 있다)로 내려간다.
-                self._update_memory_token(key, "", "")
+                else:
+                    #  만료됐다 — 파일 캐시(다른 프로세스가 갱신했을 수 있다)로 내려간다.
+                    self._update_memory_token(key, "", "")
 
         # 2. 파일 캐시 확인
         cache = self._load_token_cache()
@@ -586,9 +609,12 @@ class SessionManager:
         expired 를 모르면 빈 값으로 둔다 — 그러면 '모름 = 유효하지 않음'이 되어
         다음 조회가 파일 캐시로 내려간다(느려질 뿐 틀리지 않는다).
         """
+        fp = self._app_key_fingerprint(self._token_app_key(key)) if token else None
         if key == "REAL":
             self.real_access_token = token
             self.real_token_expired = expired or ""
+            self.real_token_app_key_fp = fp
         elif key == "AUTO":
             self.auto_access_token = token
             self.auto_token_expired = expired or ""
+            self.auto_token_app_key_fp = fp

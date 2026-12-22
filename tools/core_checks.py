@@ -80,6 +80,8 @@ CORE_TESTS = (
     "tests/test_round7_bugfixes.py",
     # 회귀 가드 (일지 인증오류 보존·백필 페이지네이션·가상계좌 개설/주문 원자성)
     "tests/test_round8_bugfixes.py",
+    # 회귀 가드 (메모리 토큰 앱키 지문·모드 전환 시 메모리 토큰 초기화)
+    "tests/test_round9_bugfixes.py",
 )
 
 

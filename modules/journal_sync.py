@@ -1019,6 +1019,14 @@ def _send_batch(payloads, outbox_ids, exec_ids):
         _mark_result({oid: (False, None, message, False) for oid in outbox_ids}, now_str)
         return 0, len(outbox_ids)
 
+    if res.status_code in (401, 403):
+        # 인증키 교체·권한 회수는 **이 건의 문제가 아니다**. 4xx 분할·거절로 세면
+        # 유효한 체결이 5회 뒤 dead-letter 로 영영 사라진다 — 키를 고치면 재시도되어야 한다.
+        message = f'{res.status_code}: {res.text[:200]}'
+        logger.warning(f"[Journal] 인증/권한 거부 — 대기열은 유지하고 다시 시도합니다: {message}")
+        _mark_result({oid: (False, None, message, False) for oid in outbox_ids}, now_str)
+        return 0, len(outbox_ids)
+
     # ── 묶음 전체 거절(400/413/422 등): 반씩 쪼개 진범을 좁힌다
     if res.status_code not in (200, 201):
         message = f'{res.status_code}: {res.text[:200]}'
@@ -1344,6 +1352,10 @@ def _send_corrections():
             logger.info(f"[Journal] 정정 대상이 서버에 없음 — 신규 등록으로 전환 "
                         f"[{row['exec_id']}]")
             _clear_patch_flag(row['id'])
+        elif res.status_code in (401, 403):
+            logger.warning(f"[Journal] 정정 인증/권한 거부 ({res.status_code}) — 대기열은 유지하고 다시 시도합니다")
+            marks[row['id']] = (False, None, f'{res.status_code}', False)
+            fail += 1
         elif res.status_code == 429 or res.status_code >= 500:
             marks[row['id']] = (False, None, f'{res.status_code}', False)
             fail += 1
@@ -1614,14 +1626,24 @@ _FILL_COLUMNS = ("time, type, code, name, qty, price, odno, org_odno, account, "
                  "order_status, stop_loss_rate")
 
 
-def _local_fills_between(cursor, since_str, until_str, limit):
-    """[since, until] 구간의 로컬 체결. 오래된 것부터. 호출자의 커서를 쓴다."""
+def _local_fills_between(cursor, since_str, until_str, limit, after=None):
+    """[since, until] 구간의 로컬 체결. 오래된 것부터. 호출자의 커서를 쓴다.
+
+    after=(time, id) 를 주면 그 지점 **다음** 행부터 잇는다 — 같은 초에 행이 많이
+    몰려도 다음 쪽이 제자리를 맴돌거나 경계 건을 건너뛰지 않게 id 로 tie-break 한다.
+    """
     statuses = tuple(_SYNCABLE_STATUS)
     placeholders = ','.join('?' * len(statuses))
-    cursor.execute(
-        f"SELECT {_FILL_COLUMNS} FROM trades "
-        f"WHERE order_status IN ({placeholders}) AND time >= ? AND time <= ? "
-        f"ORDER BY time LIMIT ?", statuses + (since_str, until_str, limit))
+    sql = (f"SELECT id AS _rowid, {_FILL_COLUMNS} FROM trades "
+           f"WHERE order_status IN ({placeholders}) AND time >= ? AND time <= ?")
+    params = list(statuses) + [since_str, until_str]
+    if after is not None:
+        after_time, after_id = after
+        sql += " AND (time > ? OR (time = ? AND id > ?))"
+        params.extend([after_time, after_time, after_id])
+    sql += " ORDER BY time, id LIMIT ?"
+    params.append(limit)
+    cursor.execute(sql, tuple(params))
     return [dict(row) for row in cursor.fetchall()]
 
 
@@ -1649,34 +1671,45 @@ def backfill_once():
         return 0, 0
 
     since = _backfill_since(_fetch_last_sync())
-    rows = _local_fills_since(since)
-    if not rows:
-        return 0, 0
-
     try:
         def _op(conn):
-            local_queued = 0
+            local_queued = local_scanned = 0
             cursor = conn.cursor()
-            for trade in rows:
-                # quiet=True: 수백 건을 훑으므로 건별 로그는 남기지 않는다.
-                #  enqueue 가 True 를 돌려준 직후의 rowcount 는 방금 실행한
-                #  INSERT OR IGNORE 의 결과라, 1이면 큐에 없던 신규 건이다.
-                if enqueue(cursor, trade, quiet=True) and cursor.rowcount:
-                    local_queued += 1
+            after = None
+            #  한 페이지(500행)만 보고 멈추면, 그 뒤 행은 last-sync 가 그대로일 때
+            #  영영 같은 500행만 다시 보게 된다. id tie-break 로 끝까지 잇는다.
+            while True:
+                rows = _local_fills_between(cursor, since, '9999-12-31 23:59:59',
+                                            _BACKFILL_MAX_ROWS, after=after)
+                if not rows:
+                    break
+                for trade in rows:
+                    local_scanned += 1
+                    # quiet=True: 수백 건을 훑으므로 건별 로그는 남기지 않는다.
+                    #  enqueue 가 True 를 돌려준 직후의 rowcount 는 방금 실행한
+                    #  INSERT OR IGNORE 의 결과라, 1이면 큐에 없던 신규 건이다.
+                    if enqueue(cursor, trade, quiet=True) and cursor.rowcount:
+                        local_queued += 1
+                if len(rows) < _BACKFILL_MAX_ROWS:
+                    break
+                last = rows[-1]
+                after = (str(last.get('time') or ''), last.get('_rowid'))
             conn.commit()
-            return local_queued
-        queued = _run_db(_op)
+            return local_queued, local_scanned
+        queued, scanned = _run_db(_op)
     except Exception as e:
         logger.warning(f"[Journal] 백필 적재 실패: {e}")
-        return 0, len(rows)
+        return 0, 0
 
+    if not scanned:
+        return 0, 0
     if queued:
         # 정상 경로가 놓친 체결이 있었다는 뜻이다 — 조용히 넘기면 안 된다.
         logger.warning(f"[Journal] 백필 — 대기열에 없던 체결 {queued}건 회수 "
-                       f"(스캔 {len(rows)}건, {since} 이후)")
+                       f"(스캔 {scanned}건, {since} 이후)")
     else:
-        logger.debug(f"[Journal] 백필 — 누락 없음 (스캔 {len(rows)}건, {since} 이후)")
-    return queued, len(rows)
+        logger.debug(f"[Journal] 백필 — 누락 없음 (스캔 {scanned}건, {since} 이후)")
+    return queued, scanned
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1730,22 +1763,22 @@ def resync_once(date_from=None, date_to=None):
             cursor = conn.cursor()
             # 라파 메모리를 지키려 한 번에 다 읽지 않고 끊어서 훑는다. 범위를
             # 소진할 때까지 계속한다 — 1년을 눌렀는데 중간에 잘리면 그게 더 나쁘다.
-            cutoff = since
+            after = None
             while True:
-                rows = _local_fills_between(cursor, cutoff, until, _BACKFILL_MAX_ROWS)
+                rows = _local_fills_between(cursor, since, until, _BACKFILL_MAX_ROWS, after=after)
                 if not rows:
                     break
                 for trade in rows:
                     local_scanned += 1
                     # resend=True: 큐에 없으면 새로 넣고, 있으면 페이로드를 다시
-                    #  만들어 덮은 뒤 전송 대기로 되돌린다. 저장된 JSON 을 그대로
-                    #  다시 보내면 그동안 고친 표현이 반영되지 않는다.
+                    #  덮고 전송 대기로 되돌린다. 저장된 JSON 을 그대로 다시 보내면
+                    #  그동안 고친 표현이 반영되지 않는다.
                     if enqueue(cursor, trade, quiet=True, backlog=True, resend=True):
-                        local_queued += cursor.rowcount   # dead-letter 행은 0 이 나온다
-                last_time = str(rows[-1].get('time') or '')
-                if len(rows) < _BACKFILL_MAX_ROWS or last_time <= cutoff:
-                    break                     # 다 훑었거나 더 진전이 없다
-                cutoff = last_time
+                        local_queued += cursor.rowcount   # dead-letter 행은 0이 나온다
+                if len(rows) < _BACKFILL_MAX_ROWS:
+                    break
+                last = rows[-1]
+                after = (str(last.get('time') or ''), last.get('_rowid'))
             conn.commit()
             return local_queued, local_scanned
         queued, scanned = _run_db(_op)

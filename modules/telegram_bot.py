@@ -1444,7 +1444,9 @@ class TelegramCommander:
         else:
             title = f"📅 [기간별 실현 손익 (최근 {days}일)]"
             
-        all_trades = self._get_refined_trades_cached(target_account=None)
+        all_trades = self._get_refined_trades_cached(
+            target_account=target_account if target_cano else None
+        )
         
         trades = []
         for t in all_trades:

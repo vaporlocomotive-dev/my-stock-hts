@@ -3819,25 +3819,30 @@ _SENSITIVE_PATTERNS = [
     (re.compile(r'((?:crtfc_key|appkey|appsecret|app_key|app_secret|client_secret|secret|api_key|x-api-key|access_token|token)=)[^&\s"\')]+',
                 re.IGNORECASE), r'\1***MASKED***'),
     # JSON/dict 본문·헤더 — 인증키·비밀키·토큰은 통째로 가린다
-    (re.compile(r'(["\'](?:appkey|appsecret|app_key|app_secret|client_secret|api_key|x-api-key|access_token|secret|authorization)["\']\s*:\s*["\'])([^"\']+)(["\'])',
+    (re.compile(r'(["\'](?:appkey|appsecret|app_key|app_secret|client_secret|api_key|x-api-key|access_token|refresh_token|id_token|token|secret|authorization)["\']\s*:\s*["\'])([^"\']+)(["\'])',
                 re.IGNORECASE), r'\1***MASKED***\3'),
     # HTTP 헤더 형태 (X-API-KEY: ...)
     (re.compile(r'(X-API-KEY\s*[:=]\s*["\']?)[^\s"\',}]+', re.IGNORECASE), r'\1***MASKED***'),
     # 텔레그램 Bot API URL 내 봇 토큰 (/bot<id>:<secret>/...)
     (re.compile(r'(/bot)\d+:[A-Za-z0-9_-]+'), r'\1***MASKED***'),
-    # Authorization 헤더 값
+    # Authorization 헤더 값 (Bearer 및 Basic 등 비-Bearer 스킴)
     (re.compile(r'(Bearer\s+)[A-Za-z0-9._\-]+', re.IGNORECASE), r'\1***MASKED***'),
+    (re.compile(r'(Authorization\s*:\s*)(?!Bearer\s+)(?:["\'][^"\']+["\']|(?:Basic|Digest|Token|Negotiate|NTLM|Bot)\s+[^\s,}\r\n]+|[^\s,}\r\n]+)',
+                re.IGNORECASE), r'\1***MASKED***'),
     # 계좌번호 — 쿼리스트링 형태. 뒤 4자리만 남긴다
     (re.compile(r'(CANO=)\d+(\d{4})', re.IGNORECASE), r'\1****\2'),
-    # 계좌번호 — JSON/dict 본문 형태
-    (re.compile(r'(["\'](?:CANO|accountNo)["\']\s*:\s*["\'])\d+(\d{4})(["\'])', re.IGNORECASE), r'\1****\2\3'),
+    (re.compile(r'(CANO=)\d+', re.IGNORECASE), r'\1****'),
+    # 계좌번호 — JSON/dict 본문 형태 (따옴표 유무·하이픈 포함 허용, 뒤 4자리만 유지)
+    (re.compile(r'(["\'](?:CANO|accountNo)["\']\s*:\s*["\']?)[\d-]+((?:\d-?){3}\d)(?=["\'\s,}]|$)', re.IGNORECASE), r'\1****\2'),
+    # 4자리 미만 등 위 규칙에 걸리지 않는 짧은 값도 통째로 가린다
+    (re.compile(r'(["\'](?:CANO|accountNo)["\']\s*:\s*["\']?)[\d-]+', re.IGNORECASE), r'\1***MASKED***'),
 ]
 
 # 정규식을 돌리기 전 값싼 사전 검사(소문자 기준). 라즈베리파이에서 DEBUG 로그를 켜면 이 필터가
 #  모든 레코드를 지나므로, 대다수인 '민감정보 없는 줄'을 문자열 검색으로 먼저 걷어낸다.
 _SENSITIVE_HINTS = ("crtfc_key", "cano", "accountno", "bearer ", "/bot", "appkey", "appsecret",
                     "app_key", "app_secret", "client_secret", "api_key", "x-api-key",
-                    "access_token", "authorization", "token=", "secret")
+                    "access_token", "authorization", "token", "secret")
 
 
 def mask_sensitive(text):

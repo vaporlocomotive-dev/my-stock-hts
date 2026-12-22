@@ -142,7 +142,7 @@ def _inspect_sqlite(db_path: Path) -> str | None:
     if not db_path.exists():
         return None
     try:
-        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
             row = conn.execute("PRAGMA integrity_check").fetchone()
             return str(row[0]) if row else "unknown"
     except sqlite3.Error as exc:

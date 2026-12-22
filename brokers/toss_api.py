@@ -139,10 +139,10 @@ def _cross_process_token_lock():
     try:
         os.makedirs(lock_dir, exist_ok=True)
         lock_path = os.path.join(lock_dir, "toss_token.lock.sqlite")
-        conn = sqlite3.connect(lock_path, timeout=15.0, isolation_level=None)
+        conn = sqlite3.connect(lock_path, timeout=20.0, isolation_level=None)
         conn.execute("BEGIN EXCLUSIVE")
     except Exception as e:
-        logger.debug(f"[Toss] 프로세스 간 토큰 락 생략(폴백 진행): {e}")
+        logger.warning(f"[Toss] 프로세스 간 토큰 락 생략(폴백 진행): {e}")
         if conn is not None:
             try:
                 conn.close()
@@ -465,6 +465,7 @@ def resolve_account_seq(force=False):
         logger.error("[Toss] 사용 가능한 계좌가 없습니다.")
         return None
 
+    from core.session import _mask_account
     target = (config.session.toss_acc_num or "").replace("-", "").strip()
     if target:
         exact = [a for a in accounts if str(a.get("accountNo", "")).replace("-", "") == target]
@@ -472,11 +473,8 @@ def resolve_account_seq(force=False):
                  if (lambda n: n.startswith(target) or target.startswith(n))(str(a.get("accountNo", "")).replace("-", ""))]
         matched = exact or loose        # 표기 차이(접두·접미)는 허용하되, 그래도 하나여야 한다
         if len(matched) != 1:
-            def _mask(n):
-                n = str(n or "").replace("-", "")
-                return f"{n[:3]}***{n[-3:]}" if len(n) > 6 else "***"
-            logger.error(f"[Toss] TOSS_ACC_NUM({_mask(target)})과 일치하는 계좌가 {len(matched)}개 — "
-                         f"보유 계좌 {[_mask(a.get('accountNo')) for a in accounts]}. "
+            logger.error(f"[Toss] TOSS_ACC_NUM({_mask_account(target)})과 일치하는 계좌가 {len(matched)}개 — "
+                         f"보유 계좌 {[_mask_account(a.get('accountNo')) for a in accounts]}. "
                          f"지정한 계좌가 아닌 곳으로 주문이 나갈 수 있어 계좌를 고르지 않는다.")
             return None
         chosen = matched[0]
@@ -487,7 +485,6 @@ def resolve_account_seq(force=False):
     config.session.toss_account_seq = seq
     if not config.session.cano:
         config.session.cano = str(chosen.get("accountNo", ""))
-    from core.session import _mask_account
     logger.info(f"[Toss] 사용 계좌: {_mask_account(chosen.get('accountNo'))} (seq={seq}, type={chosen.get('accountType')})")
     return seq
 

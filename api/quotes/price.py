@@ -963,8 +963,9 @@ def resolve_overseas_exchange(code):
         from brokers import toss_api
         stock = toss_api.get_stock(code)
         if isinstance(stock, dict):
-            excd = _api().us_excd_normalize(stock.get('market') or stock.get('exchange'))
-            if excd:
+            raw_ex = str(stock.get('market') or stock.get('exchange') or '').strip().upper()
+            excd = _api().us_excd_normalize(raw_ex)
+            if excd in ("NAS", "NYS", "AMS"):
                 config.session.update_cache_and_save(code, excd)
                 return excd
     except Exception as e:

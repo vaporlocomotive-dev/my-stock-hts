@@ -2593,7 +2593,7 @@ def run_backtest():
         try:
             from modules import benchmark as _bench
             bh_ret, bh_mdd = _bench.buy_hold([sim_df], str(sim_df.iloc[0]['date']), str(sim_df.iloc[-1]['date']),
-                                             is_overseas=is_overseas)
+                                             is_overseas=is_overseas, is_etf=is_etf)
         except Exception as e:      # noqa: BLE001 - 대조군 실패가 결과 리포트를 막으면 안 된다
             logger.debug(f"[대조군] {code} 단순 보유 계산 실패: {type(e).__name__} — {e}")
             bh_ret = bh_mdd = None

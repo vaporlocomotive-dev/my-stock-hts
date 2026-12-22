@@ -12,7 +12,7 @@ from datetime import datetime
 INDEX_EDGE_TOLERANCE_DAYS = 14      # 지수 저장분이 구간 양 끝에서 이만큼(달력일)까지 비어도 같은 구간으로 본다
 
 
-def buy_hold(frames, d0, d1, dates=None, is_overseas=False):
+def buy_hold(frames, d0, d1, dates=None, is_overseas=False, is_etf=False):
     """동일가중 단순 보유 — d0 이후 첫 종가에 사서 d1 이전 마지막 종가에 판다. (수익%, MDD%) | (None, None).
 
     frames: [DataFrame(date 'YYYYMMDD', close)] — 백테스트와 같은 수정 일봉을 넘긴다.
@@ -20,10 +20,11 @@ def buy_hold(frames, d0, d1, dates=None, is_overseas=False):
     core.trading_cost 로 뺀다. MDD 는 '산 뒤 방치' 일별 자산곡선(종목별 비중이 흘러간다)으로 잰다.
     dates: 자산곡선의 날짜 축. 없으면 종목들 날짜의 합집합.
     is_overseas: 해외 종목이면 해외 수수료 체계로 비용을 뺀다(단일 종목 백테스트 화면).
+    is_etf: 국내 ETF·ETN 여부(bool 또는 frames 와 같은 길이의 시퀀스) — True 면 매도 거래세 면제.
     """
     from core import trading_cost
     paths = []
-    for df in frames:
+    for idx, df in enumerate(frames):
         if df is None or getattr(df, "empty", True):
             continue
         s = df[(df["date"].astype(str) >= d0) & (df["date"].astype(str) <= d1)]
@@ -33,7 +34,8 @@ def buy_hold(frames, d0, d1, dates=None, is_overseas=False):
         b, e = cl[0], cl[-1]
         if b <= 0:
             continue
-        cost = trading_cost.round_trip_cost(b, e, 1, is_overseas) / b
+        frame_is_etf = (bool(is_etf[idx]) if isinstance(is_etf, (list, tuple)) else bool(is_etf)) and not bool(is_overseas)
+        cost = trading_cost.round_trip_cost(b, e, 1, is_overseas, is_etf=frame_is_etf) / b
         paths.append((dict(zip(s["date"].astype(str), cl / b)), e / b - cost))
     if not paths:
         return None, None

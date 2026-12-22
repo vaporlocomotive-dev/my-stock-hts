@@ -112,9 +112,18 @@ def init_tables():
     #  여기서 던지면 관찰 모드 기동이 멈춘다. 그게 맞다 — 기동 실패는 외부 감시자가
     #  알리지만([[process-death-watchdog]]), 조용히 초기화된 원장은 아무도 모른다.
     if _get_state('seed', strict=True) is None:
-        _set_state('seed', seed)
-        _set_state('cash', seed)
-        _set_state('started_at', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        started_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            with _db().transaction() as cur:
+                sql = "INSERT OR REPLACE INTO paper_state (key, value) VALUES (?, ?)"
+                cur.execute(sql, ('seed', json.dumps(seed)))
+                cur.execute(sql, ('cash', json.dumps(seed)))
+                cur.execute(sql, ('started_at', json.dumps(started_at)))
+        except Exception as e:      # noqa: BLE001
+            # seed 만 남고 cash 가 없는 반쪽 개설은 다음 기동이 seed 존재만 보고
+            #  건너뛰어 현금 0원 계좌로 굳는다 — 한 트랜잭션으로 함께 되돌린다.
+            logger.error(f"[PAPER] 가상 계좌 개설 실패 — 되돌렸습니다: {e}", exc_info=True)
+            raise
         logger.info(f"[PAPER] 가상 계좌 개설: 시드 {seed:,}원")
 
 
@@ -471,13 +480,27 @@ def place_order(action, code, qty, price, name=None):
                 "output": {"ODNO": odno, "ORD_TMD": datetime.now().strftime('%H%M%S')}}
 
 
-def _book_fill(action, code, name, qty, price, odno, now):
+def _book_fill(action, code, name, qty, price, odno, now, order_state=None):
     """체결 한 건을 가상 원장(예수금·포지션·체결 기록)에 한 트랜잭션으로 반영한다.
 
     성공이면 None, 실패면 _fail() 응답을 돌려준다. 즉시 체결(place_order)과 시험 모델의
     지연·분할 체결(_advance_orders)이 같은 원장 코드를 쓴다 — 두 벌이면 비용·손익 계산이
     갈라진다. 호출부가 _lock 을 잡고 부른다.
+
+    order_state 를 주면 paper_orders 행 갱신도 **같은 트랜잭션**에서 끝낸다 — 원장은
+    기록됐는데 주문 상태가 옛 값으로 남아 같은 단계가 다시 체결되는 이중 기록을 막는다.
     """
+    def _persist_order_state(cur):
+        if not order_state:
+            return
+        cur.execute(
+            "UPDATE paper_orders SET filled_qty=?, fill_amount=?, status=?, "
+            "last_fill_at=?, next_stage=?, updated_at=? WHERE odno=?",
+            (order_state['filled_qty'], order_state['fill_amount'], order_state['status'],
+             order_state['last_fill_at'], order_state['next_stage'],
+             order_state['updated_at'], order_state['odno']))
+        if cur.rowcount == 0:
+            raise RuntimeError(f"paper order not found: {order_state['odno']}")
     pos = _db().execute_query(
         "SELECT name, qty, avg_price, first_buy_at FROM paper_positions WHERE code=?",
         (code,), fetch='one')
@@ -520,6 +543,7 @@ def _book_fill(action, code, name, qty, price, odno, now):
                 cur.execute(pos_sql, pos_args)
                 cur.execute(_FILL_SQL, (now, '매수', code, name, qty, price,
                                         amount, fee, 0.0, 0.0, odno))
+                _persist_order_state(cur)
         except Exception as e:      # noqa: BLE001
             logger.error(f"[PAPER] 매수 원장 기록 실패({code} {qty}주) — "
                          f"되돌렸습니다(주문 없음): {e}", exc_info=True)
@@ -555,6 +579,7 @@ def _book_fill(action, code, name, qty, price, odno, now):
                 cur.execute(pos_sql, pos_args)
                 cur.execute(_FILL_SQL, (now, '매도', code, name or pos[0], qty, price,
                                         amount, fee, profit_amt, profit_rate, odno))
+                _persist_order_state(cur)
         except Exception as e:      # noqa: BLE001
             logger.error(f"[PAPER] 매도 원장 기록 실패({code} {qty}주) — "
                          f"되돌렸습니다(주문 없음): {e}", exc_info=True)
@@ -1129,18 +1154,25 @@ def _update_order(odno, **kw):
 def _execute_stage(order, qty, when):
     """주문 한 건의 체결 단계 하나를 원장에 남긴다. 실패면 주문을 'failed' 로 닫는다."""
     stamp = when.strftime('%Y-%m-%d %H:%M:%S')
+    new_filled = int(order["filled_qty"] or 0) + qty
+    new_amount = float(order["fill_amount"] or 0) + qty * float(order["price"])
+    done = new_filled >= int(order["qty"])
+    new_status = "filled" if done else _OPEN
+    order_state = {
+        'odno': order["odno"], 'filled_qty': new_filled, 'fill_amount': new_amount,
+        'status': new_status, 'last_fill_at': stamp,
+        'next_stage': order["next_stage"],
+        'updated_at': _now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
     booked = _book_fill(order["side"], order["code"], order["name"], qty, order["price"],
-                        order["odno"], stamp)
+                        order["odno"], stamp, order_state=order_state)
     if booked is not None:
         _update_order(order["odno"], status="failed", note=str(booked.get("msg1")))
         order["status"] = "failed"
         return False
-    order["filled_qty"] = int(order["filled_qty"] or 0) + qty
-    order["fill_amount"] = float(order["fill_amount"] or 0) + qty * float(order["price"])
-    done = order["filled_qty"] >= int(order["qty"])
-    order["status"] = "filled" if done else _OPEN
-    _update_order(order["odno"], filled_qty=order["filled_qty"], fill_amount=order["fill_amount"],
-                  status=order["status"], last_fill_at=stamp, next_stage=order["next_stage"])
+    order["filled_qty"] = new_filled
+    order["fill_amount"] = new_amount
+    order["status"] = new_status
     return True
 
 

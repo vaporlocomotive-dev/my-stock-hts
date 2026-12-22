@@ -78,6 +78,8 @@ CORE_TESTS = (
     "tests/test_round6_bugfixes.py",
     # 회귀 가드 (마스킹 보강·토스 거래소 정규화/폴백·벤치마크 ETF 세제·파일럿 ro 조회)
     "tests/test_round7_bugfixes.py",
+    # 회귀 가드 (일지 인증오류 보존·백필 페이지네이션·가상계좌 개설/주문 원자성)
+    "tests/test_round8_bugfixes.py",
 )
 
 

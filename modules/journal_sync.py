@@ -905,6 +905,18 @@ def _fetch_pending(limit=_BATCH_SIZE):
         return []
 
 
+def _mask_error(error):
+    if not error:
+        return ''
+    text = str(error)
+    try:
+        import config
+        text = config.mask_sensitive(text)
+    except Exception:
+        pass
+    return text[:500]
+
+
 def _mark_result(results_by_id, now_str):
     """전송 결과를 대기열에 반영한다. {outbox_id: (synced, remote_id, error, rejected)}
 
@@ -937,11 +949,12 @@ def _mark_result(results_by_id, now_str):
                         (now_str, remote_id, now_str, outbox_id))
                     continue
 
+                safe_error = _mask_error(error)
                 cursor.execute(
                     "UPDATE journal_outbox SET attempts = attempts + 1, "
                     "reject_count = COALESCE(reject_count, 0) + ?, "
                     "last_attempt_at = ?, last_error = ? WHERE id = ?",
-                    (1 if rejected else 0, now_str, (error or '')[:500], outbox_id))
+                    (1 if rejected else 0, now_str, safe_error, outbox_id))
                 if not rejected:
                     continue
                 cursor.execute(
@@ -949,7 +962,7 @@ def _mark_result(results_by_id, now_str):
                     "WHERE id = ? AND dead_at IS NULL AND COALESCE(reject_count, 0) >= ?",
                     (now_str, outbox_id, _MAX_REJECTS))
                 if cursor.rowcount:
-                    local_buried.append((outbox_id, error))
+                    local_buried.append((outbox_id, safe_error))
             conn.commit()
             return local_buried
         buried = _run_db(_op) or []

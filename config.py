@@ -3826,12 +3826,12 @@ _SENSITIVE_PATTERNS = [
     # 텔레그램 Bot API URL 내 봇 토큰 (/bot<id>:<secret>/...)
     (re.compile(r'(/bot)\d+:[A-Za-z0-9_-]+'), r'\1***MASKED***'),
     # Authorization 헤더 값 (Bearer 및 Basic 등 비-Bearer 스킴)
-    (re.compile(r'(Bearer\s+)[A-Za-z0-9._\-]+', re.IGNORECASE), r'\1***MASKED***'),
+    (re.compile(r'(Bearer\s+)[^\s"\',}]+', re.IGNORECASE), r'\1***MASKED***'),
     (re.compile(r'(Authorization\s*:\s*)(?!Bearer\s+)(?:["\'][^"\']+["\']|(?:Basic|Digest|Token|Negotiate|NTLM|Bot)\s+[^\s,}\r\n]+|[^\s,}\r\n]+)',
                 re.IGNORECASE), r'\1***MASKED***'),
-    # 계좌번호 — 쿼리스트링 형태. 뒤 4자리만 남긴다
-    (re.compile(r'(CANO=)\d+(\d{4})', re.IGNORECASE), r'\1****\2'),
-    (re.compile(r'(CANO=)\d+', re.IGNORECASE), r'\1****'),
+    # 계좌번호 — 쿼리스트링 형태 (CANO/accountNo, 하이픈 포함 허용). 뒤 4자리만 남긴다
+    (re.compile(r'((?:CANO|accountNo)=)[\d-]+((?:\d-?){3}\d)(?=[&\s"\',)}]|$)', re.IGNORECASE), r'\1****\2'),
+    (re.compile(r'((?:CANO|accountNo)=)[\d-]+', re.IGNORECASE), r'\1****'),
     # 계좌번호 — JSON/dict 본문 형태 (따옴표 유무·하이픈 포함 허용, 뒤 4자리만 유지)
     (re.compile(r'(["\'](?:CANO|accountNo)["\']\s*:\s*["\']?)[\d-]+((?:\d-?){3}\d)(?=["\'\s,}]|$)', re.IGNORECASE), r'\1****\2'),
     # 4자리 미만 등 위 규칙에 걸리지 않는 짧은 값도 통째로 가린다

@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import hashlib
+import hmac
 import logging
 import threading
 from core import jsonio
@@ -112,10 +113,11 @@ class SessionManager:
 
     def _clear_memory_tokens(self):
         """메모리 토큰 캐시를 비운다(새 기동/모드 전환). 디스크 캐시는 앱키 지문으로 걸러진다."""
-        self.real_access_token = self.auto_access_token = ""
-        self.real_token_expired = self.auto_token_expired = ""
-        self.real_token_app_key_fp = None
-        self.auto_token_app_key_fp = None
+        with self._TOKEN_CACHE_LOCK:
+            self.real_access_token = self.auto_access_token = ""
+            self.real_token_expired = self.auto_token_expired = ""
+            self.real_token_app_key_fp = None
+            self.auto_token_app_key_fp = None
 
     def initialize(self, mode=None):
         #  같은 프로세스에서 initialize 를 다시 부르면 이전 모드의 메모리 토큰이
@@ -299,6 +301,9 @@ class SessionManager:
             self.auto_acnt_prdt_cd = self.acnt_prdt_cd
             self.auto_app_key = ""
             self.auto_app_secret = ""
+            self.app_key = ""
+            self.app_secret = ""
+            self.hts_id = ""
 
             _config().console.print("\n[bold magenta]토스증권 환경을 로드했습니다. (실제 자산 거래 주의)[/bold magenta]")
 
@@ -460,9 +465,10 @@ class SessionManager:
                          "(앱키당 1분 1회 제한).")
 
     def _token_app_key(self, key):
-        """토큰 슬롯을 발급한 앱키. 앱키 개념이 없는 슬롯(TOSS)은 None."""
-        if key == "REAL": return self.real_app_key
-        if key == "AUTO": return self.auto_app_key
+        """토큰 슬롯을 발급한 앱키. 앱키가 비어 있으면 None."""
+        if key == "REAL": return self.real_app_key or None
+        if key == "AUTO": return self.auto_app_key or None
+        if key == "TOSS": return self.toss_app_key or None
         return None
 
     @staticmethod
@@ -470,6 +476,14 @@ class SessionManager:
         """앱키를 캐시에 남길 수 있는 형태로 축약한다. 키 자체는 절대 파일에 쓰지 않는다."""
         if not app_key: return None
         return hashlib.sha256(app_key.encode('utf-8')).hexdigest()[:16]
+
+    @staticmethod
+    def _fingerprint_matches(stored_fp, expected_fp):
+        """두 앱키 지문을 상수 시간으로 비교한다. 둘 다 None 일 때만 일치로 본다."""
+        if stored_fp is None or expected_fp is None:
+            return stored_fp is None and expected_fp is None
+        return (isinstance(stored_fp, str) and isinstance(expected_fp, str)
+                and hmac.compare_digest(stored_fp, expected_fp))
 
     def _check_token_validity(self, token_info, key=None):
         """만료 시각과 **발급 앱키**가 모두 맞아야 유효하다.
@@ -489,7 +503,11 @@ class SessionManager:
 
         if key is not None:
             expected_fp = self._app_key_fingerprint(self._token_app_key(key))
-            if expected_fp and token_info.get('app_key_fp') != expected_fp:
+            stored_fp = token_info.get('app_key_fp')
+            if key in ("REAL", "AUTO") and not expected_fp:
+                # 앱키가 비어 있을 때(예: 토스 시세 관찰모드) 다른 앱키의 캐시 토큰을 돌려주지 않는다.
+                return False
+            if not self._fingerprint_matches(stored_fp, expected_fp):
                 # 지문이 없거나(구버전 캐시) 다르면 남의 토큰으로 보고 재발급시킨다.
                 return False
         
@@ -516,34 +534,35 @@ class SessionManager:
          호출이 먼저 한 번 실패하고, 하필 그것이 손절 주문이면 그 주문이 실패한다.
          메모리에서도 만료를 보면 그 창이 사라진다(만료 1분 전에 미리 재발급).
         """
-        # 1. 메모리 확인 (force_disk_reload가 아닐 때만)
-        if not force_disk_reload:
-            token = self.real_access_token if key == "REAL" else (
-                self.auto_access_token if key == "AUTO" else "")
-            if token:
-                expired_str = (self.real_token_expired if key == "REAL"
-                               else self.auto_token_expired)
-                stored_fp = (self.real_token_app_key_fp if key == "REAL"
-                             else self.auto_token_app_key_fp)
-                expected_fp = self._app_key_fingerprint(self._token_app_key(key))
-                if stored_fp != expected_fp:
-                    #  앱키가 바뀌었다(모드 전환·키 교체) — 파일 경로와 같은 기준으로
-                    #  남의 앱키가 발급한 메모리 토큰을 거부한다.
-                    self._update_memory_token(key, "", "")
-                elif self._memory_token_alive(expired_str):
-                    return token
-                else:
-                    #  만료됐다 — 파일 캐시(다른 프로세스가 갱신했을 수 있다)로 내려간다.
-                    self._update_memory_token(key, "", "")
+        with self._TOKEN_CACHE_LOCK:
+            # 1. 메모리 확인 (force_disk_reload가 아닐 때만)
+            if not force_disk_reload:
+                token = self.real_access_token if key == "REAL" else (
+                    self.auto_access_token if key == "AUTO" else "")
+                if token:
+                    expired_str = (self.real_token_expired if key == "REAL"
+                                   else self.auto_token_expired)
+                    stored_fp = (self.real_token_app_key_fp if key == "REAL"
+                                 else self.auto_token_app_key_fp)
+                    expected_fp = self._app_key_fingerprint(self._token_app_key(key))
+                    if not stored_fp or not expected_fp or not self._fingerprint_matches(stored_fp, expected_fp):
+                        #  앱키가 바뀌었다(모드 전환·키 교체) — 파일 경로와 같은 기준으로
+                        #  남의 앱키가 발급한 메모리 토큰을 거부한다.
+                        self._update_memory_token(key, "", "")
+                    elif self._memory_token_alive(expired_str):
+                        return token
+                    else:
+                        #  만료됐다 — 파일 캐시(다른 프로세스가 갱신했을 수 있다)로 내려간다.
+                        self._update_memory_token(key, "", "")
 
-        # 2. 파일 캐시 확인
-        cache = self._load_token_cache()
-        token_info = cache.get(key)
-        if self._check_token_validity(token_info, key):
-            token = token_info['access_token']
-            self._update_memory_token(key, token, token_info.get('token_expired'))
-            return token
-        return None
+            # 2. 파일 캐시 확인
+            cache = self._load_token_cache()
+            token_info = cache.get(key)
+            if self._check_token_validity(token_info, key):
+                token = token_info['access_token']
+                self._update_memory_token(key, token, token_info.get('token_expired'))
+                return token
+            return None
 
     @staticmethod
     def _memory_token_alive(expired_str):
@@ -566,9 +585,8 @@ class SessionManager:
         읽기·수정·쓰기를 한 락 안에서 한다 — 나누면 다른 종류의 토큰이 조용히 사라진다
         (_TOKEN_CACHE_LOCK 주석 참조).
         """
-        self._update_memory_token(key, token, expired)
-
         with self._TOKEN_CACHE_LOCK:
+            self._update_memory_token(key, token, expired)
             cache = self._load_token_cache()
             cache[key] = {
                 "access_token": token,
@@ -589,7 +607,10 @@ class SessionManager:
         if not token_info: return False
 
         expected_fp = self._app_key_fingerprint(self._token_app_key(key))
-        if expected_fp and token_info.get('app_key_fp') != expected_fp:
+        stored_fp = token_info.get('app_key_fp')
+        if key in ("REAL", "AUTO") and not expected_fp:
+            return False
+        if not self._fingerprint_matches(stored_fp, expected_fp):
             return False
         
         issued_at_str = token_info.get('issued_at')
@@ -609,12 +630,13 @@ class SessionManager:
         expired 를 모르면 빈 값으로 둔다 — 그러면 '모름 = 유효하지 않음'이 되어
         다음 조회가 파일 캐시로 내려간다(느려질 뿐 틀리지 않는다).
         """
-        fp = self._app_key_fingerprint(self._token_app_key(key)) if token else None
-        if key == "REAL":
-            self.real_access_token = token
-            self.real_token_expired = expired or ""
-            self.real_token_app_key_fp = fp
-        elif key == "AUTO":
-            self.auto_access_token = token
-            self.auto_token_expired = expired or ""
-            self.auto_token_app_key_fp = fp
+        with self._TOKEN_CACHE_LOCK:
+            fp = self._app_key_fingerprint(self._token_app_key(key)) if token else None
+            if key == "REAL":
+                self.real_access_token = token
+                self.real_token_expired = expired or ""
+                self.real_token_app_key_fp = fp
+            elif key == "AUTO":
+                self.auto_access_token = token
+                self.auto_token_expired = expired or ""
+                self.auto_token_app_key_fp = fp

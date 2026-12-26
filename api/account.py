@@ -96,7 +96,7 @@ def get_overseas_balance(cano=None, acnt_prdt_cd=None, retries=None):
         # Rate Limit 발생 시 잠시 대기 후 재시도 (call_api 내부 재시도와 별개로 루프 내 처리)
         if data.get('msg_cd') == 'EGW00201':
             time.sleep(0.5)
-            data = _api().call_api(constants.API_URLS["OVERSEAS"]["INQUIRY"]["BALANCE"], "overseas", "inquiry", "balance", params=params)
+            data = _api().call_api(constants.API_URLS["OVERSEAS"]["INQUIRY"]["BALANCE"], "overseas", "inquiry", "balance", params=params, retries=retries)
 
         if data.get('rt_cd') == '0':
             for item in data.get('output1', []):

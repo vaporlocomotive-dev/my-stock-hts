@@ -117,6 +117,7 @@ def get_domestic_index_chart(code):
             fetch_failed = False
             current_end_date = today
             retry_count = 0
+            neterr_retries = 0
             while len(all_items) < 300 and retry_count < 10:
                 params = {
                     "FID_COND_MRKT_DIV_CODE": "U",
@@ -127,6 +128,7 @@ def get_domestic_index_chart(code):
                 }
                 data = api_caller(params)
                 if data.get('rt_cd') == '0':
+                    neterr_retries = 0
                     # 빈 행/None 응답 방어
                     items = [it for it in (data.get('output2') or []) if it.get('stck_bsop_date')]
                     if items:
@@ -140,6 +142,11 @@ def get_domestic_index_chart(code):
                 elif data.get('msg_cd') == 'EGW00201':
                     time.sleep(0.5)
                     retry_count += 1
+                elif data.get('msg_cd') == 'NETERR' and neterr_retries < 2:
+                    # 유휴 keep-alive 연결 끊김 한 번에 남은 페이지를 버리지 않도록 2회까지 재시도한다.
+                    neterr_retries += 1
+                    time.sleep(0.2)
+                    continue
                 else:
                     if not all_items and log_fail:
                         logger.warning(f"[API] 지수({code}) 조회 실패: {data.get('msg1')} (Code: {data.get('msg_cd')})")

@@ -466,6 +466,15 @@ class TraderLifecycleMixin:
             self.market_status_notified = {}
             context.SYSTEM_LOGGER = self.log
 
+            # [수정] 시작 메시지용 초기 잔고 스냅샷은 _run_loop 스레드 시작 전에 확보한다
+            #  (_run_loop 이 첫 주기에서 initial_holdings/initial_summary 를 소비하며 None 으로 비운다).
+            holdings = self.initial_holdings
+            summary = self.initial_summary
+
+            # [수정] stop() 이 ConclusionMonitor 를 중지하므로 재시작 시에도 반드시 다시 띄운다
+            #  (ConclusionMonitor.start() 는 스레드가 살아 있으면 멱등).
+            _pkg().ConclusionMonitor().start()
+
             self.thread = threading.Thread(target=self._run_loop, daemon=True, name="AutoTrader")
             self.thread.start()
 
@@ -484,9 +493,7 @@ class TraderLifecycleMixin:
                     self.log("💤 [장 마감 대기] 현재는 거래 시간이 아닙니다. 장 시작 시 자동으로 매매가 개시됩니다.")
                 self.log("━" * 85)
             
-            # [수정] 시작 메시지 생성 로직은 초기화 시 저장된 데이터 활용
-            holdings = self.initial_holdings
-            summary = self.initial_summary
+            # [수정] 시작 메시지 생성 로직은 스레드 기동 전에 스냅샷한 초기 잔고 활용
             #  [Fix 2026-10-25] 시작 자산을 보류한 날(집계 결손·직전 대비 급감·조회 실패)에는
             #   '초기 자산 0원'이 찍혔고, 예수금도 그 조건에 묶여 함께 0원이었다 — 잔고가 빈
             #   계좌와 글자가 같다. 보류 사유는 위의 경고가 따로 알린다. 예수금은 기동 잔고

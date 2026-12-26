@@ -13,7 +13,7 @@ from core import jsonio
 import os
 import sqlite3 # [추가] DB 직접 접근용
 from datetime import datetime, timedelta
-from collections import Counter
+from collections import Counter, deque
 from rich.prompt import Prompt
 from rich.markup import escape
 from rich.table import Table
@@ -181,14 +181,14 @@ def get_mystock_log_tail(lines=20):
     if not os.path.exists(log_path):
         return "로그 파일이 존재하지 않습니다."
     try:
-        with open(log_path, 'r', encoding='utf-8') as f:
-            content = f.readlines()
-            tail = "".join(content[-lines:])
+        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+            tail = "".join(deque(f, maxlen=max(1, int(lines))))
+            tail = config.mask_sensitive(tail)
             if len(tail) > 2000: # 텔레그램 메시지 길이 제한 방어
                 tail = tail[-2000:]
             return tail
     except Exception as e:
-        return f"로그 읽기 실패: {e}"
+        return f"로그 읽기 실패: {config.mask_sensitive(str(e))}"
 
 # [추가] 거래 제한 종목 파일 경로 및 관리 함수
 RESTRICTED_FILE = os.path.join(config.JSON_DIR, "restricted_stocks.json")

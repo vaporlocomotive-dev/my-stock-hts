@@ -84,6 +84,8 @@ CORE_TESTS = (
     "tests/test_round9_bugfixes.py",
     # 보안 감사 회귀 가드 (PR #10/#11/#12 후속: 세션 락/지문 fail-closed, 마스킹 보강, outbox 에러 마스킹)
     "tests/test_sec_r10_12_fixes.py",
+    # 회귀 가드 (하트비트 토큰 가림·실시간 피드 모드전환·지수 NETERR 재시도·TR 로그·해외잔고 retries·봇 재기동·로그꼬리 마스킹·cost_amt 재큐잉)
+    "tests/test_round10_bugfixes.py",
 )
 
 

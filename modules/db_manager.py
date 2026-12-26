@@ -869,6 +869,10 @@ class DBManager:
                     return True
 
                 except sqlite3.OperationalError as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)
                         continue
@@ -877,6 +881,10 @@ class DBManager:
                     self._note_write_failure("거래 기록", f"{type_str} {code} No.{odno}", e)
                     return False
                 except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     if self._is_screen_output_allowed() and config.SCREEN_DEBUG_LEVEL != "OFF":
                         config.console.print(f"[red][DB] Insert Error: {e}[/red]")
                     self._note_write_failure("거래 기록", f"{type_str} {code} No.{odno}", e)
@@ -1029,11 +1037,16 @@ class DBManager:
                         # 체결 내용이 바뀌었으면 매매일지 대기열의 스냅샷도 같이 고친다.
                         #  같은 트랜잭션에서 해야 '로컬은 고쳐졌는데 큐엔 옛 값'인 틈이 없다.
                         if any(v is not None for v in (price, qty, profit_amt, profit_rate)):
-                            self._requeue_journal_after_update(cursor, odno, where_status, on_date)
+                            requeue_status = order_status if order_status is not None else where_status
+                            self._requeue_journal_after_update(cursor, odno, requeue_status, on_date)
 
                         conn.commit()
                     return True
                 except sqlite3.OperationalError as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)
                         continue
@@ -1045,6 +1058,10 @@ class DBManager:
                     self._note_write_failure("거래내역 갱신", str(odno), e)
                     return False
                 except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     self._note_write_failure("거래내역 갱신", str(odno), e)
                     return False
     
@@ -1321,7 +1338,7 @@ class DBManager:
             cursor.execute(f"""
                 SELECT code, time, type, qty FROM trades
                 WHERE code IN ({ph}) AND order_status = '체결'{acc_sql}
-                ORDER BY code, time ASC""", codes + acc_args)
+                ORDER BY code, time ASC, id ASC""", codes + acc_args)
 
             running = {}
             for row in cursor.fetchall():

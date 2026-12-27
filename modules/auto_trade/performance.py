@@ -111,7 +111,7 @@ def calculate_statistics(records, past_trades_of=None):
             if code not in buy_times: buy_times[code] = []
             buy_times[code].append(dt)
             
-            reason_raw = r.get('reason', '')
+            reason_raw = r.get('reason') or ''
             reason_key = "기타"
             if "조건 만족" in reason_raw:
                 if "슈퍼모멘텀" in reason_raw:
@@ -170,7 +170,7 @@ def calculate_statistics(records, past_trades_of=None):
             worst_trade = t
         
         # [추가] 매도 사유 분석
-        reason = t.get('reason', '기타')
+        reason = t.get('reason') or '기타'
         reason_key = "기타"
         if "반익절" in reason: reason_key = "반익절"
         elif "과열" in reason: reason_key = "과열매도"

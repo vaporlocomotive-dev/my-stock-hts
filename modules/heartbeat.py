@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import time
 
@@ -302,6 +303,20 @@ def evaluate(now=None, path=None):
 # 감시자(외부 프로세스)용 — 알림만 한다
 # ---------------------------------------------------------------------------
 
+_TG_BOT_TOKEN_URL_RE = re.compile(r"/bot[^/\s?'\")]+")
+
+
+def _mask_telegram_error(text, token=""):
+    """전송 오류 문구에서 텔레그램 봇 토큰을 가린다(config 미임포트 환경 대비)."""
+    masked = str(text or "")
+    if not masked:
+        return masked
+    masked = _TG_BOT_TOKEN_URL_RE.sub("/bot***", masked)
+    if token:
+        masked = masked.replace(str(token), "***")
+    return masked
+
+
 def _send_telegram(text):
     """텔레그램 직접 발신.
 
@@ -321,10 +336,10 @@ def _send_telegram(text):
             timeout=15,
         )
         if r.status_code != 200:
-            return False, f"HTTP {r.status_code}: {r.text[:200]}"
+            return False, f"HTTP {r.status_code}: {_mask_telegram_error(r.text, token)[:200]}"
         return True, ""
     except Exception as e:
-        return False, str(e)
+        return False, _mask_telegram_error(e, token)
 
 
 def _load_alert_state():

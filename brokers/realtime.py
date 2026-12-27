@@ -1297,16 +1297,30 @@ _feed = None
 _feed_lock = threading.RLock()
 
 
+def _expected_feed_cls():
+    """현재 세션 모드에 맞는 피드 클래스를 반환한다."""
+    if getattr(config.session, 'is_toss', False):
+        # 토스 WebSocket 피드는 실계좌 주문 채널을 함께 구독한다.
+        return TossPollingFeed if getattr(config.session, 'is_paper', False) else TossWsFeed
+    return KisRealtimeFeed
+
+
 def get_feed():
-    """현재 모드에 맞는 실시간 피드 싱글톤을 반환한다(자동 시작하지 않음)."""
+    """현재 모드에 맞는 실시간 피드 싱글톤을 반환한다(자동 시작하지 않음).
+
+    같은 프로세스에서 모드가 바뀌면(예: KIS→토스, 토스→가상투자) 기존 피드를 중지하고
+    현재 모드에 맞는 피드로 교체한다.
+    """
     global _feed
     with _feed_lock:
-        if _feed is None:
-            if getattr(config.session, 'is_toss', False):
-                # 토스 WebSocket 피드는 실계좌 주문 채널을 함께 구독한다.
-                _feed = TossPollingFeed() if getattr(config.session, 'is_paper', False) else TossWsFeed()
-            else:
-                _feed = KisRealtimeFeed()
+        want_cls = _expected_feed_cls()
+        if _feed is None or not isinstance(_feed, want_cls):
+            if _feed is not None:
+                try:
+                    _feed.stop()
+                except Exception as e:
+                    logger.warning(f"[Realtime] 모드 전환 중 기존 피드 중지 실패: {config.mask_sensitive(str(e))}")
+            _feed = want_cls()
         return _feed
 
 
@@ -1329,6 +1343,7 @@ def stop_feed():
     with _feed_lock:
         if _feed is not None:
             _feed.stop()
+            _feed = None
 
 
 def update_symbols(priority, other=None):

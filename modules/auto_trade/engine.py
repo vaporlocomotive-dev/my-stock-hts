@@ -2370,19 +2370,8 @@ class OrderManager:
         self.update_order_status(code, odno, OrderStatus.FILLED)
         return True
 
-    def _order_settled_at_exchange(self, odno):
-        """이 주문이 거래소에서 **종결**됐는지 당일 주문내역으로 확인한다.
-
-        반환: True=종결(잔량 0 — 전량 체결이든 취소든 더 이상 살아 있지 않다)
-              False=아직 살아 있다(잔량 > 0)
-              None=확인 불가(조회 실패·내역에 없음) — 단정하지 않는다
-
-        [왜 이게 필요한가] 고아 pending을 자동으로 풀지 못한 이유는 하나였다.
-        "주문이 실제로 살아 있는데 pending을 풀면 매수를 열어 둔 채 매도가 나가 서로
-        싸운다." 맞는 걱정이지만, 그 전제는 '살아 있는지 알 수 없다'는 것이다.
-        당일 주문내역을 보면 알 수 있다 — 주문 무응답 대사(api._reconcile_unknown_order)가
-        이미 같은 방식을 쓴다. 확인된 것만 풀면 그 위험이 성립하지 않는다.
-        """
+    def _find_today_order_row(self, odno):
+        """당일 주문내역에서 해당 주문번호 행을 찾는다. 조회 실패·미발견 시 None."""
         try:
             hist = api.get_today_history()
             rows = (hist or {}).get('output1') or []
@@ -2393,14 +2382,47 @@ class OrderManager:
             return None
         target = _norm_odno(odno)
         for r in rows:
-            if _norm_odno(r.get('odno')) != target:
-                continue
-            try:
-                # 잔량이 곧 '살아 있는 수량'이다. 체결/취소 어느 쪽이든 0이면 종결이다.
-                return int(float(r.get('rmn_qty') or 0)) <= 0
-            except (TypeError, ValueError):
-                return None
-        return None      # 내역에 없다 — 조회 범위 밖일 수 있으므로 단정하지 않는다
+            if _norm_odno(r.get('odno')) == target:
+                return r
+        return None
+
+    def _order_settled_at_exchange(self, odno, row=None):
+        """이 주문이 거래소에서 **종결**됐는지 당일 주문내역으로 확인한다.
+
+        반환: True=종결(잔량 0 — 전량 체결이든 취소든 더 이상 살아 있지 않다)
+              False=아직 살아 있다(잔량 > 0)
+              None=확인 불가(조회 실패·내역에 없음·rmn_qty 누락) — 단정하지 않는다
+
+        [왜 이게 필요한가] 고아 pending을 자동으로 풀지 못한 이유는 하나였다.
+        "주문이 실제로 살아 있는데 pending을 풀면 매수를 열어 둔 채 매도가 나가 서로
+        싸운다." 맞는 걱정이지만, 그 전제는 '살아 있는지 알 수 없다'는 것이다.
+        당일 주문내역을 보면 알 수 있다 — 주문 무응답 대사(api._reconcile_unknown_order)가
+        이미 같은 방식을 쓴다. 확인된 것만 풀면 그 위험이 성립하지 않는다.
+        """
+        r = row if row is not None else self._find_today_order_row(odno)
+        if not r:
+            return None      # 내역에 없다 — 조회 범위 밖일 수 있으므로 단정하지 않는다
+        raw_rmn = r.get('rmn_qty')
+        # rmn_qty 누락/빈 문자열을 0(종결)으로 접지 않는다 — 모르는 것은 None.
+        if raw_rmn is None or str(raw_rmn).strip() == '':
+            return None
+        try:
+            # 잔량이 곧 '살아 있는 수량'이다. 체결/취소 어느 쪽이든 0이면 종결이다.
+            return int(float(raw_rmn)) <= 0
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _is_row_fully_filled(row):
+        """당일 주문내역 행이 전량 체결됐는지 확인한다."""
+        if not isinstance(row, dict):
+            return False
+        try:
+            ord_qty = int(float(row.get('ord_qty') or 0))
+            ccld_qty = int(float(row.get('tot_ccld_qty') or 0))
+            return ord_qty > 0 and ccld_qty >= ord_qty
+        except (TypeError, ValueError):
+            return False
 
     def _release_settled_orphan(self, code, odno):
         """거래소에서 종결이 확인된 고아 주문의 로컬 상태만 정리한다. (정리했으면 True)
@@ -2408,9 +2430,14 @@ class OrderManager:
         체결 기록 자체는 ConclusionMonitor가 당일 체결 내역에서 따로 남긴다 — 여기서
         체결을 '주장'하지 않는다. 하는 일은 pending 해제뿐이고, 그래야 그 종목이 다음
         주기부터 다시 손절·트레일링 판정을 받는다.
+        단, 전량 매도 주문이 체결 종결로 확인된 경우에는 유예돼 있던 앵커·반익절
+        정리(_cleanup_full_sell)까지 함께 수행해 낡은 고점이 다음 재진입에 남지 않게 한다.
         """
-        if self._order_settled_at_exchange(odno) is not True:
+        row = self._find_today_order_row(odno)
+        if self._order_settled_at_exchange(odno, row=row) is not True:
             return False
+        cleanup_code = None
+        fully_filled = self._is_row_fully_filled(row)
         with self._lock:
             orders = self.pending_orders.get(code) or {}
             if odno not in orders:
@@ -2424,13 +2451,15 @@ class OrderManager:
                 _oa.discard(str(odno))
             _sc = getattr(self, 'sell_cleanup_odnos', None)
             if _sc is not None:
-                _sc.pop(str(odno), None)
+                cleanup_code = _sc.pop(str(odno), None)
             _cf = getattr(self, 'cancel_failures', None)
             if _cf is not None:
                 _cf.pop(str(odno), None)
             _cd = getattr(self, 'cancel_deferred', None)
             if _cd is not None:
                 _cd.pop(str(odno), None)
+        if cleanup_code and fully_filled:
+            self._cleanup_full_sell(cleanup_code)
         self.trader.log(f"[고아주문 해제] {code} No.{utils.format_order_no(odno)} — "
                         f"당일 주문내역에서 잔량 0(종결) 확인 → 대기 해제. "
                         f"이 종목의 손절·트레일링 판정이 다시 돌아갑니다")

@@ -385,7 +385,7 @@ def _serve_forever(httpd, started):
     의도한 종료가 아니면 **경고를 남기고 되살린다** — 조용히 사라지면 사용자에게는
     '웹서버가 또 죽었다'로만 보이고 원인이 어디에도 남지 않는다.
     """
-    global _restarts
+    global _server, _server_thread, _restarts
     crashed = None
     try:
         started.set()
@@ -396,6 +396,7 @@ def _serve_forever(httpd, started):
     except Exception as e:
         crashed = e
 
+    exhausted = False
     with _server_lock:
         # 의도적 종료(stop_web_server)면 여기서 끝이다.
         if _stopping or _server is not httpd:
@@ -404,8 +405,17 @@ def _serve_forever(httpd, started):
             return
         if _restarts >= MAX_SERVER_RESTARTS:
             logger.error(f"[webchart] 서버가 {_restarts}회 되살아난 뒤 또 멈췄습니다 — 재시작을 중단합니다: {crashed}")
-            return
-        _restarts += 1
+            _server = _server_thread = None
+            exhausted = True
+        else:
+            _restarts += 1
+
+    if exhausted:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        return
 
     logger.warning(f"[webchart] 서버 루프가 예기치 않게 멈춰 되살립니다 "
                    f"({_restarts}/{MAX_SERVER_RESTARTS}): {crashed}")

@@ -117,7 +117,7 @@ class TelegramCommander:
     def start(self):
         if not self.bot_token: return
         if not config.ENABLE_TELEGRAM: return # [추가] 텔레그램 비활성화 시 시작 안 함
-        if self.is_running: return # [추가] 중복 실행 방지
+        if self.is_running and self.thread is not None and self.thread.is_alive(): return # [추가] 중복 실행 방지 (죽은 스레드는 재시작 허용)
 
         # [추가] 명령 수신은 fail-closed 다(_handle_message). 알림 전송은 되지만 명령이
         #  전부 무시되는 상태를 운용자가 모르면 '봇이 죽었다'로 오해하므로 여기서 알린다.
@@ -179,7 +179,8 @@ class TelegramCommander:
                     
             except Exception as e:
                 if self.is_running:
-                    err_msg = str(e)
+                    from modules.telegram_notify import _redact_telegram_secrets
+                    err_msg = _redact_telegram_secrets(e)
                     if "Max retries exceeded" in err_msg or "Network is unreachable" in err_msg or "Connection reset by peer" in err_msg:
                         logger.warning(f"[Telegram] 일시적인 네트워크 연결 오류로 폴링 재시도 중...")
                     else:
@@ -414,7 +415,7 @@ class TelegramCommander:
                 stock_stats[code]['rates'].append(rate)
                 if p > 0: stock_stats[code]['wins'] += 1
 
-                reason_raw = r.get('reason', '')
+                reason_raw = r.get('reason') or ''
                 reason_simple = "기타"
                 if "반익절" in reason_raw: reason_simple = "반익절"
                 elif "과열" in reason_raw: reason_simple = "과열매도"
@@ -1733,7 +1734,8 @@ class TelegramCommander:
                 if not cur_price or cur_price <= 0:
                     continue
                 pos['current_price'] = float(cur_price)
-                pos['profit_rate'] = ((pos['current_price'] - pos['buy_price']) / pos['buy_price']) * 100
+                buy_p = float(pos.get('buy_price') or 0)
+                pos['profit_rate'] = ((pos['current_price'] - buy_p) / buy_p) * 100 if buy_p > 0 else 0.0
                 priced.append(pos)
                 
             if not priced:
@@ -2637,7 +2639,10 @@ class TelegramCommander:
             elif days == 30: period_str = "월간"
             else: period_str = f"최근 {days}일"
 
-        all_trades = self._get_refined_trades_cached(target_account=None)
+        target_cano = config.session.auto_cano or config.session.cano
+        target_acnt = config.session.auto_acnt_prdt_cd if config.session.auto_cano else config.session.acnt_prdt_cd
+        target_account = f"{target_cano}-{target_acnt}" if target_cano and target_acnt else None
+        all_trades = self._get_refined_trades_cached(target_account=target_account)
         
         trades = []
         for t in all_trades:
@@ -2706,18 +2711,18 @@ class TelegramCommander:
             type_str = f"{base_type}{tag_disp}"
             name = t['name']
             code = t['code']
-            qty = t['qty']
-            price = float(t['price'])
+            qty = api.safe_float(t.get('qty'), default=0.0)
+            price = api.safe_float(t.get('price'), default=0.0)
             price_str = f"{price:,.2f}" if price < 1000 and "." in str(price) else f"{int(price):,}"
             
-            total_val = price * float(qty)
+            total_val = price * qty
             total_str = f"{total_val:,.2f}" if price < 1000 and "." in str(price) else f"{int(total_val):,}"
             
             # 손익
             profit_msg = ""
             if "매도" in type_str:
                 amt = t.get('profit_amt', 0)
-                rate = t.get('profit_rate', 0.0)
+                rate = api.safe_float(t.get('profit_rate'), default=0.0)
                 if amt is not None:
                     profit_msg = f"\n   └ {amt:+,}원 ({rate:+.2f}%)"
             

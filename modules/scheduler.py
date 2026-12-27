@@ -297,7 +297,11 @@ class SystemScheduler:
             return
 
         try:
-            target_t = datetime.strptime(target_time_str, "%H%M").time()
+            try:
+                target_t = datetime.strptime(target_time_str, "%H%M").time()
+            except (TypeError, ValueError):
+                logger.warning(f"[Scheduler] 잘못된 AUTO_MORNING_BRIEFING_TIME({target_time_str!r}) — 기본값 0830으로 폴백합니다.")
+                target_t = datetime.strptime("0830", "%H%M").time()
             start_dt = now.replace(hour=target_t.hour, minute=target_t.minute, second=0, microsecond=0)
             end_dt = start_dt + timedelta(hours=1)
 
@@ -431,6 +435,8 @@ class SystemScheduler:
              밖에서 도는 감시자(tools/hts_watchdog.py, cron)가 그때 알린다.
              되살리지는 않는다 — 알리기만 한다(modules/heartbeat.py 주석 참조).
         """
+        if not self.is_running:
+            return
         now = time.time()
         if now - self.last_heartbeat_time > 60:
             self.last_heartbeat_time = now

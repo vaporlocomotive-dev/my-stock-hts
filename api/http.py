@@ -719,7 +719,8 @@ class ThrottledSession(requests.Session):
                     continue
                 
                 # [수정] 최종 실패 시 로그 출력 및 마지막 응답/예외 반환
-                logger.error(f"⚠️ API 요청 최종 실패. 사유: {str(e)}")
+                tr_tag = f" [TR {req_tr_id}]" if req_tr_id else ""
+                logger.error(f"⚠️ API 요청 최종 실패{tr_tag}. 사유: {str(e)}")
                 if response is not None:
                     return response
                 raise e

@@ -336,7 +336,7 @@ def _send_telegram(text):
             timeout=15,
         )
         if r.status_code != 200:
-            return False, f"HTTP {r.status_code}: {_mask_telegram_error(r.text[:200], token)}"
+            return False, f"HTTP {r.status_code}: {_mask_telegram_error(r.text, token)[:200]}"
         return True, ""
     except Exception as e:
         return False, _mask_telegram_error(e, token)

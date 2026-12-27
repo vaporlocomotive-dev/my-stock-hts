@@ -50,6 +50,25 @@ class TestHeartbeatTokenMasking:
         assert fake_token not in err
         assert "HTTP 500" in err
 
+    def test_masks_token_spanning_200_char_truncation_boundary(self, monkeypatch):
+        fake_token = "111222:" + ("S" * 33)  # len == 40, spans 190..230
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", fake_token)
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "999999")
+
+        resp_raw = MagicMock(status_code=500, text=("x" * 190) + fake_token + " tail")
+        with patch.object(requests, "post", return_value=resp_raw):
+            ok, err = heartbeat._send_telegram("ping")
+        assert ok is False
+        assert "111222:SSS" not in err
+        assert "***" in err
+
+        resp_url = MagicMock(status_code=500, text=("x" * 186) + f"/bot{fake_token}/sendMessage")
+        with patch.object(requests, "post", return_value=resp_url):
+            ok, err = heartbeat._send_telegram("ping")
+        assert ok is False
+        assert "111222:SSS" not in err
+        assert "/bot***" in err
+
 
 class TestRealtimeFeedModeSwitch:
     def test_stop_feed_clears_singleton_and_mode_switch_replaces_feed(self, monkeypatch):
@@ -75,6 +94,28 @@ class TestRealtimeFeedModeSwitch:
         assert isinstance(f3, realtime.TossWsFeed)
         assert stopped == [True]
 
+        realtime.stop_feed()
+        assert realtime._feed is None
+
+    def test_mode_switch_logs_old_feed_stop_exception(self, monkeypatch, caplog):
+        realtime._feed = None
+        monkeypatch.setattr(config.session, "is_toss", True)
+        monkeypatch.setattr(config.session, "is_paper", True)
+        old_feed = realtime.get_feed()
+        assert isinstance(old_feed, realtime.TossPollingFeed)
+
+        def boom():
+            raise RuntimeError("stop boom CANO=12345678")
+
+        monkeypatch.setattr(old_feed, "stop", boom)
+        monkeypatch.setattr(config.session, "is_paper", False)
+        with caplog.at_level(logging.WARNING, logger="hts"):
+            new_feed = realtime.get_feed()
+        assert isinstance(new_feed, realtime.TossWsFeed)
+        assert any(
+            r.levelno >= logging.WARNING and "stop boom" in r.message and "1234" not in r.message
+            for r in caplog.records
+        )
         realtime.stop_feed()
         assert realtime._feed is None
 
@@ -299,6 +340,72 @@ class TestDbRollbackAndRequeue:
         finally:
             db.close_all_connections()
 
+    def test_update_trade_cost_amt_only_requeues_outbox(self, tmp_path, monkeypatch):
+        db_file = tmp_path / "r10_cost.db"
+        monkeypatch.setattr(config, "DB_FILE_PATH", str(db_file))
+        db = db_manager.DBManager()
+        try:
+            db.insert_trade(
+                "매도", "005930", "삼성전자", 1, "70000", "OD_COST_1",
+                order_status="체결", custom_time="2026-12-23 10:00:00",
+                profit_amt=1000, profit_rate=1.5, buy_price=69000, cost_amt=0.0,
+            )
+            called = []
+            monkeypatch.setattr(
+                db, "_requeue_journal_after_update",
+                lambda cur, odno, ws, on_date: called.append((odno, ws, on_date)),
+            )
+            ok = db.update_trade(
+                "OD_COST_1", cost_amt=50.0, where_status="체결", on_date="2026-12-23",
+            )
+            assert ok is True
+            assert called == [("OD_COST_1", "체결", "2026-12-23")]
+            saved = db._get_conn().execute(
+                "SELECT cost_amt FROM trades WHERE odno='OD_COST_1'"
+            ).fetchone()[0]
+            assert saved == pytest.approx(50.0)
+
+            # 상태만 바꾸는 갱신(5개 체결 필드 모두 None)은 재큐잉하지 않는다
+            called.clear()
+            ok = db.update_trade(
+                "OD_COST_1", order_status="체결", where_status="체결", on_date="2026-12-23",
+            )
+            assert ok is True
+            assert called == []
+        finally:
+            db.close_all_connections()
+
+    def test_insert_and_update_trade_no_unbound_local_when_get_conn_fails(self, tmp_path, monkeypatch):
+        import sqlite3
+        import sys
+
+        db_file = tmp_path / "r10_conn_fail.db"
+        monkeypatch.setattr(config, "DB_FILE_PATH", str(db_file))
+        monkeypatch.setattr(db_manager.time, "sleep", lambda _s: None)
+        db = db_manager.DBManager()
+        try:
+            for exc_cls in (sqlite3.OperationalError, RuntimeError):
+                monkeypatch.setattr(
+                    db, "_get_conn",
+                    lambda ec=exc_cls: (_ for _ in ()).throw(ec("conn failed")),
+                )
+                unbound = []
+
+                def tracer(frame, event, arg):
+                    if event == "exception" and issubclass(arg[0], UnboundLocalError):
+                        unbound.append(f"{frame.f_code.co_name}: {arg[1]}")
+                    return tracer
+
+                sys.settrace(tracer)
+                try:
+                    assert db.insert_trade("매수", "005930", "삼성전자", 1, "70000", "OD_FAIL") is False
+                    assert db.update_trade("OD_FAIL", price="70500", on_date="2026-12-23") is False
+                finally:
+                    sys.settrace(None)
+                assert unbound == [], f"{exc_cls.__name__} raised {unbound}"
+        finally:
+            db.close_all_connections()
+
 
 class TestOrphanSettlementGuards:
     def test_empty_rmn_qty_is_unknown_not_settled(self, monkeypatch):
@@ -427,6 +534,40 @@ class TestPositiveStopLossGuard:
         assert not trader.order_manager.send_order.called
         assert any("손절 기준 없음" in m for m in logs)
 
+    @pytest.mark.parametrize("bad_sl", [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 5.0])
+    def test_execute_buy_orders_blocks_non_finite_zero_and_positive_sl(self, monkeypatch, bad_sl):
+        from modules.auto_trade.trader import AutoTrader
+        trader = object.__new__(AutoTrader)
+        trader._lock = threading.RLock()
+        trader.is_running = True
+        trader.portfolio_heat_amt = 0.0
+        trader.trade_records = []
+        trader.trailing_stop_cache = {}
+        trader.half_tp_cache = set()
+        logs = []
+        trader.log = lambda msg: logs.append(msg)
+        trader.order_manager = MagicMock()
+        trader.order_manager.is_pending.return_value = False
+        trader.risk_manager = MagicMock()
+        trader.risk_manager.portfolio_risk_budget_left.return_value = 0.0
+
+        monkeypatch.setattr(config, "SELL_STRATEGY", {
+            **config.SELL_STRATEGY,
+            "USE_ATR_STOP": False,
+            "STOP_LOSS_RATE": bad_sl,
+        })
+        cand = {
+            "code": "005930", "name": "삼성전자", "price": 70000, "score": 8.0,
+            "atr": 0.0, "ind": {}, "reason": "조건 만족", "group": "stocks_kr",
+            "price_is_realtime": True,
+        }
+        trader._execute_buy_orders(
+            [cand], avail_cash=5_000_000, invest_ratio=0.25,
+            current_holdings_count=0, max_holdings=4,
+        )
+        assert not trader.order_manager.send_order.called
+        assert any("손절 기준 없음" in m for m in logs)
+
 
 class TestNullReasonAndPositionAndHistory:
     def test_performance_and_stats_handle_none_reason(self):
@@ -478,6 +619,31 @@ class TestNullReasonAndPositionAndHistory:
         assert seen_accounts == ["12345678-01"]
         assert "삼성전자" in msg
 
+    @pytest.mark.parametrize(
+        "auto_cano,auto_acnt,cano,acnt",
+        [
+            ("12345678", None, "", "01"),
+            ("12345678", "", "", "01"),
+            ("", "01", "87654321", None),
+            ("", "01", "87654321", ""),
+        ],
+    )
+    def test_trade_history_guards_empty_or_none_acnt(self, monkeypatch, auto_cano, auto_acnt, cano, acnt):
+        cmd = object.__new__(telegram_bot.TelegramCommander)
+        monkeypatch.setattr(config.session, "auto_cano", auto_cano)
+        monkeypatch.setattr(config.session, "auto_acnt_prdt_cd", auto_acnt)
+        monkeypatch.setattr(config.session, "cano", cano)
+        monkeypatch.setattr(config.session, "acnt_prdt_cd", acnt)
+        seen_accounts = []
+
+        def fake_refined(target_account=None):
+            seen_accounts.append(target_account)
+            return []
+
+        cmd._get_refined_trades_cached = fake_refined
+        cmd._get_trade_history(days=None)
+        assert seen_accounts == [None]
+
 
 class TestWebDashboardAndSchedulerFixes:
     def test_web_dashboard_clears_server_after_max_restarts(self, monkeypatch):
@@ -493,7 +659,7 @@ class TestWebDashboardAndSchedulerFixes:
         assert web_dashboard.is_web_server_running() is False
         assert fake_srv.server_close.called is True
 
-    def test_scheduler_heartbeat_noop_when_stopped_and_bad_briefing_time(self, monkeypatch):
+    def test_scheduler_heartbeat_noop_when_stopped_and_bad_briefing_time(self, monkeypatch, caplog):
         from modules import scheduler
         sched = object.__new__(scheduler.SystemScheduler)
         sched.is_running = False
@@ -506,5 +672,11 @@ class TestWebDashboardAndSchedulerFixes:
         monkeypatch.setattr(config, "AUTO_MORNING_BRIEFING_TIME", "INVALID")
         sched.last_briefing_date = None
         sched._last_briefing_attempt = None
-        # 잘못된 시각 문자열이어도 예외 로깅 없이 기본 0830 으로 폴백해야 한다
-        sched._check_morning_briefing()
+        # 잘못된 시각 문자열이어도 ERROR 로깅 없이 WARNING 후 기본 0830 으로 폴백해야 한다
+        with caplog.at_level(logging.WARNING, logger="modules.scheduler"):
+            sched._check_morning_briefing()
+        assert any(
+            r.levelno == logging.WARNING and "AUTO_MORNING_BRIEFING_TIME" in r.message and "0830" in r.message
+            for r in caplog.records
+        )
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)

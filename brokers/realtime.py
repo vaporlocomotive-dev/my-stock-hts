@@ -1318,8 +1318,8 @@ def get_feed():
             if _feed is not None:
                 try:
                     _feed.stop()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"[Realtime] 모드 전환 중 기존 피드 중지 실패: {config.mask_sensitive(str(e))}")
             _feed = want_cls()
         return _feed
 

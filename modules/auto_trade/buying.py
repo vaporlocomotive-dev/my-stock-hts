@@ -295,7 +295,7 @@ class TraderBuyingMixin:
                 sl_rate = float(sl_rate)
             except (TypeError, ValueError):
                 sl_rate = 0.0
-            if sl_rate >= 0:
+            if not (math.isfinite(sl_rate) and sl_rate < 0):
                 self.log(f"피라미딩 보류: {name} - 손절 기준 없음 "
                          f"(ATR 손절 {'ON(ATR 미확보)' if use_atr_stop else 'OFF'} + 고정 손절 0). "
                          f"청산 기준과 손실액 상한이 모두 없는 증액은 하지 않습니다.")
@@ -1365,7 +1365,7 @@ class TraderBuyingMixin:
                 sl_rate = float(sl_rate)
             except (TypeError, ValueError):
                 sl_rate = 0.0
-            if sl_rate >= 0:
+            if not (math.isfinite(sl_rate) and sl_rate < 0):
                 self.log(f"[매수 보류] {cand.get('name', '')}({cand.get('code', '')}) 손절 기준 없음 — "
                          f"ATR 손절 {'ON(ATR 미확보)' if use_atr_stop else 'OFF'} + 고정 손절 0(미사용). "
                          f"청산 기준과 손실액 상한이 모두 사라지므로 진입하지 않습니다. "

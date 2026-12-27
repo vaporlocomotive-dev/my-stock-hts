@@ -2641,7 +2641,7 @@ class TelegramCommander:
 
         target_cano = config.session.auto_cano or config.session.cano
         target_acnt = config.session.auto_acnt_prdt_cd if config.session.auto_cano else config.session.acnt_prdt_cd
-        target_account = f"{target_cano}-{target_acnt}" if target_cano else None
+        target_account = f"{target_cano}-{target_acnt}" if target_cano and target_acnt else None
         all_trades = self._get_refined_trades_cached(target_account=target_account)
         
         trades = []

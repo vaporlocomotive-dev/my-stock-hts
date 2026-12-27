@@ -300,6 +300,7 @@ class SystemScheduler:
             try:
                 target_t = datetime.strptime(target_time_str, "%H%M").time()
             except (TypeError, ValueError):
+                logger.warning(f"[Scheduler] 잘못된 AUTO_MORNING_BRIEFING_TIME({target_time_str!r}) — 기본값 0830으로 폴백합니다.")
                 target_t = datetime.strptime("0830", "%H%M").time()
             start_dt = now.replace(hour=target_t.hour, minute=target_t.minute, second=0, microsecond=0)
             end_dt = start_dt + timedelta(hours=1)

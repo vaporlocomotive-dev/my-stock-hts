@@ -82,6 +82,8 @@ CORE_TESTS = (
     "tests/test_round8_bugfixes.py",
     # 회귀 가드 (메모리 토큰 앱키 지문·모드 전환 시 메모리 토큰 초기화)
     "tests/test_round9_bugfixes.py",
+    # 보안 감사 회귀 가드 (PR #10/#11/#12 후속: 세션 락/지문 fail-closed, 마스킹 보강, outbox 에러 마스킹)
+    "tests/test_sec_r10_12_fixes.py",
 )
 
 

@@ -44,7 +44,10 @@ def bot():
 def _history(bot, rows, days=7):
     """get_trades는 id DESC(최신 우선)로 반환한다 — 실제 순서를 그대로 흉내낸다."""
     ordered = sorted(rows, key=lambda r: r['id'], reverse=True)
-    with patch('modules.telegram_bot.db_manager.db.get_trades', return_value=ordered), \
+    with patch('modules.telegram_bot.config.session.auto_cano', ''), \
+         patch('modules.telegram_bot.config.session.cano', '12345678'), \
+         patch('modules.telegram_bot.config.session.acnt_prdt_cd', '01'), \
+         patch('modules.telegram_bot.db_manager.db.get_trades', return_value=ordered), \
          patch('modules.telegram_bot.db_manager.db.get_all_stock_strategies', return_value=[]), \
          patch('modules.telegram_bot.auto_trade.get_restricted_stocks', return_value={}):
         return bot._get_trade_history(days=days)

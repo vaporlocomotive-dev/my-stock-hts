@@ -3823,8 +3823,8 @@ _SENSITIVE_PATTERNS = [
                 re.IGNORECASE), r'\1***MASKED***\3'),
     # HTTP 헤더 형태 (X-API-KEY: ...)
     (re.compile(r'(X-API-KEY\s*[:=]\s*["\']?)[^\s"\',}]+', re.IGNORECASE), r'\1***MASKED***'),
-    # 텔레그램 Bot API URL 내 봇 토큰 (/bot<id>:<secret>/...)
-    (re.compile(r'(/bot)\d+:[A-Za-z0-9_-]+'), r'\1***MASKED***'),
+    # 텔레그램 Bot API URL 내 봇 토큰 (/bot<id>:<secret>/..., %3A 퍼센트 인코딩 포함)
+    (re.compile(r'(/bot)\d+(?::|%3[aA])(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2})+'), r'\1***MASKED***'),
     # Authorization 헤더 값 (Bearer 및 Basic 등 비-Bearer 스킴)
     (re.compile(r'(Bearer\s+)[^\s"\',}]+', re.IGNORECASE), r'\1***MASKED***'),
     (re.compile(r'(Authorization\s*:\s*)(?!Bearer\s+)(?:["\'][^"\']+["\']|(?:Basic|Digest|Token|Negotiate|NTLM|Bot)\s+[^\s,}\r\n]+|[^\s,}\r\n]+)',

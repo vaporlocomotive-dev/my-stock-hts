@@ -181,9 +181,11 @@ def get_mystock_log_tail(lines=20):
     if not os.path.exists(log_path):
         return "로그 파일이 존재하지 않습니다."
     try:
+        from modules.telegram_notify import _redact_telegram_secrets
+        max_lines = min(max(1, int(lines)), 500)
         with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-            tail = "".join(deque(f, maxlen=max(1, int(lines))))
-            tail = config.mask_sensitive(tail)
+            tail = "".join(deque(f, maxlen=max_lines))
+            tail = _redact_telegram_secrets(tail)
             if len(tail) > 2000: # 텔레그램 메시지 길이 제한 방어
                 tail = tail[-2000:]
             return tail

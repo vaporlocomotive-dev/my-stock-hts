@@ -435,7 +435,7 @@ class SystemScheduler:
              밖에서 도는 감시자(tools/hts_watchdog.py, cron)가 그때 알린다.
              되살리지는 않는다 — 알리기만 한다(modules/heartbeat.py 주석 참조).
         """
-        if not self.is_running:
+        if not getattr(self, 'is_running', True):
             return
         now = time.time()
         if now - self.last_heartbeat_time > 60:

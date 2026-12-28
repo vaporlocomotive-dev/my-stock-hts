@@ -873,8 +873,8 @@ class DBManager:
                     if conn is not None:
                         try:
                             conn.rollback()
-                        except Exception:
-                            pass
+                        except Exception as rb_err:      # noqa: BLE001
+                            logger.warning(f"[DB] insert_trade 롤백 실패: {rb_err}")
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)
                         continue
@@ -886,8 +886,8 @@ class DBManager:
                     if conn is not None:
                         try:
                             conn.rollback()
-                        except Exception:
-                            pass
+                        except Exception as rb_err:      # noqa: BLE001
+                            logger.warning(f"[DB] insert_trade 롤백 실패: {rb_err}")
                     if self._is_screen_output_allowed() and config.SCREEN_DEBUG_LEVEL != "OFF":
                         config.console.print(f"[red][DB] Insert Error: {e}[/red]")
                     self._note_write_failure("거래 기록", f"{type_str} {code} No.{odno}", e)
@@ -1050,8 +1050,8 @@ class DBManager:
                     if conn is not None:
                         try:
                             conn.rollback()
-                        except Exception:
-                            pass
+                        except Exception as rb_err:      # noqa: BLE001
+                            logger.warning(f"[DB] update_trade 롤백 실패: {rb_err}")
                     if "locked" in str(e) and attempt < 4:
                         time.sleep(0.5)
                         continue
@@ -1066,8 +1066,8 @@ class DBManager:
                     if conn is not None:
                         try:
                             conn.rollback()
-                        except Exception:
-                            pass
+                        except Exception as rb_err:      # noqa: BLE001
+                            logger.warning(f"[DB] update_trade 롤백 실패: {rb_err}")
                     self._note_write_failure("거래내역 갱신", str(odno), e)
                     return False
     
@@ -1344,7 +1344,7 @@ class DBManager:
             cursor.execute(f"""
                 SELECT code, time, type, qty FROM trades
                 WHERE code IN ({ph}) AND order_status = '체결'{acc_sql}
-                ORDER BY code, time ASC, id ASC""", codes + acc_args)
+                ORDER BY code, time ASC, rowid ASC""", codes + acc_args)
 
             running = {}
             for row in cursor.fetchall():

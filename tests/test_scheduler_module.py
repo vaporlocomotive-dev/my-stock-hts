@@ -24,10 +24,23 @@ def test_scheduler_heartbeat_trigger(mock_tg, app_scheduler):
     if isinstance(app_scheduler, MagicMock):
         pytest.skip("실제 스케줄러 객체가 필요합니다.")
         
-    # 의도적으로 에러 카운트를 조작
-    app_scheduler.trader.consecutive_errors = 6
-    app_scheduler.last_heartbeat_time = 0  # 쿨타임 무시하여 즉시 검사되도록 유도
-    app_scheduler._check_heartbeat()  # 스케줄러 내부 하트비트 트리거 메서드라 가정
+    # Round 10(#14)부터 _check_heartbeat() 는 중지 상태(is_running=False)에서
+    # heartbeat.stopped() 를 덮어쓰지 않도록 즉시 반환한다. 실행 중 상태로 검증하고
+    # 싱글톤 오염을 막기 위해 테스트 뒤 원복한다.
+    prev_running = app_scheduler.is_running
+    prev_errors = app_scheduler.trader.consecutive_errors
+    prev_hb_time = app_scheduler.last_heartbeat_time
+    prev_problem = getattr(app_scheduler, '_last_problem_msg', "")
+    try:
+        app_scheduler.is_running = True
+        app_scheduler.trader.consecutive_errors = 6
+        app_scheduler.last_heartbeat_time = 0  # 쿨타임 무시하여 즉시 검사되도록 유도
+        app_scheduler._check_heartbeat()  # 스케줄러 내부 하트비트 트리거 메서드라 가정
+    finally:
+        app_scheduler.is_running = prev_running
+        app_scheduler.trader.consecutive_errors = prev_errors
+        app_scheduler.last_heartbeat_time = prev_hb_time
+        app_scheduler._last_problem_msg = prev_problem
     
     # 텔레그램 모듈이 아닌 스케줄러 모듈에서 알림을 발송하는지 확인
     assert mock_tg.called

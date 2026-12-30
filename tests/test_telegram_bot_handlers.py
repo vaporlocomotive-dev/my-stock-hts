@@ -32,7 +32,10 @@ def test_cmd_history(mock_get_trades, commander):
         {'time': recent_time, 'type': 'buy', 'name': 'Samsung', 'code': '005930', 'qty': 10, 'price': 50000, 'odno': '1', 'order_status': '체결'}
     ]
     
-    with patch.object(commander.trader, '_refine_trade_records') as mock_refine:
+    with patch.object(config.session, 'auto_cano', ''), \
+         patch.object(config.session, 'cano', '12345678'), \
+         patch.object(config.session, 'acnt_prdt_cd', '01'), \
+         patch.object(commander.trader, '_refine_trade_records') as mock_refine:
         mock_refine.side_effect = lambda x: x
         res = commander._cmd_history(['5'])
         assert "거래 내역" in res

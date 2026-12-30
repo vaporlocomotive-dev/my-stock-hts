@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -36,7 +36,11 @@ def _redact_telegram_secrets(text):
     masked = _TELEGRAM_BOT_SEGMENT_RE.sub('/bot[REDACTED]', masked)
     token = getattr(config, 'TELEGRAM_BOT_TOKEN', '')
     if token:
-        masked = masked.replace(str(token), '[REDACTED]')
+        tok = str(token)
+        masked = masked.replace(tok, '[REDACTED]')
+        quoted = quote(tok, safe="")
+        if quoted != tok:
+            masked = re.sub(re.escape(quoted), '[REDACTED]', masked, flags=re.IGNORECASE)
     mask_fn = getattr(config, 'mask_sensitive', None)
     if callable(mask_fn):
         masked = mask_fn(masked)

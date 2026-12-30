@@ -34,6 +34,7 @@ import os
 import re
 import socket
 import time
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -313,7 +314,11 @@ def _mask_telegram_error(text, token=""):
         return masked
     masked = _TG_BOT_TOKEN_URL_RE.sub("/bot***", masked)
     if token:
-        masked = masked.replace(str(token), "***")
+        tok = str(token)
+        masked = masked.replace(tok, "***")
+        quoted = quote(tok, safe="")
+        if quoted != tok:
+            masked = re.sub(re.escape(quoted), "***", masked, flags=re.IGNORECASE)
     return masked
 
 

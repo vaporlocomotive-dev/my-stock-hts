@@ -626,10 +626,14 @@ class TestNullReasonAndPositionAndHistory:
             ("12345678", "", "", "01"),
             ("", "01", "87654321", None),
             ("", "01", "87654321", ""),
+            ("", "", "", ""),
+            ("   ", "01", "", ""),
         ],
     )
     def test_trade_history_guards_empty_or_none_acnt(self, monkeypatch, auto_cano, auto_acnt, cano, acnt):
         cmd = object.__new__(telegram_bot.TelegramCommander)
+        monkeypatch.setattr(config.session, "is_toss", False)
+        monkeypatch.setattr(config.session, "is_paper", False)
         monkeypatch.setattr(config.session, "auto_cano", auto_cano)
         monkeypatch.setattr(config.session, "auto_acnt_prdt_cd", auto_acnt)
         monkeypatch.setattr(config.session, "cano", cano)
@@ -641,8 +645,57 @@ class TestNullReasonAndPositionAndHistory:
             return []
 
         cmd._get_refined_trades_cached = fake_refined
+        msg = cmd._get_trade_history(days=None)
+        assert seen_accounts == []
+        assert "거래 내역이 없습니다" in msg
+
+    @pytest.mark.parametrize(
+        "is_toss,is_paper,cano,expected",
+        [
+            (True, False, "TOSS1234", "TOSS1234-"),
+            (False, True, "PAPER", "PAPER-"),
+        ],
+    )
+    def test_trade_history_scopes_no_acnt_modes_with_trailing_hyphen(self, monkeypatch, is_toss, is_paper, cano, expected):
+        cmd = object.__new__(telegram_bot.TelegramCommander)
+        monkeypatch.setattr(config.session, "is_toss", is_toss)
+        monkeypatch.setattr(config.session, "is_paper", is_paper)
+        monkeypatch.setattr(config.session, "auto_cano", cano)
+        monkeypatch.setattr(config.session, "auto_acnt_prdt_cd", "")
+        monkeypatch.setattr(config.session, "cano", cano)
+        monkeypatch.setattr(config.session, "acnt_prdt_cd", "")
+        seen_accounts = []
+
+        def fake_refined(target_account=None):
+            seen_accounts.append(target_account)
+            return []
+
+        cmd._get_refined_trades_cached = fake_refined
         cmd._get_trade_history(days=None)
-        assert seen_accounts == [None]
+        assert seen_accounts == [expected]
+
+    def test_secret_masking_handles_percent_encoded_and_bare_bot_tokens(self, tmp_path, monkeypatch):
+        from modules.telegram_notify import _redact_telegram_secrets
+
+        raw_token = "123456:SECRET_TOKEN_XYZ"
+        enc_upper = "123456%3ASECRET_TOKEN_XYZ"
+        enc_lower = "123456%3asecret_token_xyz"
+        monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", raw_token)
+
+        masked_cfg = config.mask_sensitive(f"https://api.telegram.org/bot{enc_upper}/getUpdates /both /bottom")
+        assert "SECRET_TOKEN_XYZ" not in masked_cfg
+        assert "/both" in masked_cfg and "/bottom" in masked_cfg
+
+        assert "SECRET_TOKEN_XYZ" not in heartbeat._mask_telegram_error(f"echo {enc_upper}", token=raw_token)
+        assert "secret_token_xyz" not in heartbeat._mask_telegram_error(f"echo {enc_lower}", token=raw_token)
+        assert "SECRET_TOKEN_XYZ" not in _redact_telegram_secrets(f"echo {enc_upper}")
+        assert "secret_token_xyz" not in _redact_telegram_secrets(f"echo {enc_lower}")
+
+        log_file = tmp_path / "mystock.log"
+        log_file.write_text(f"bare {raw_token}\nenc /bot{enc_upper}/sendMessage\n", encoding="utf-8")
+        monkeypatch.setattr(config, "LOG_DIR", str(tmp_path))
+        tail = at_common.get_mystock_log_tail(lines=999999)
+        assert "SECRET_TOKEN_XYZ" not in tail
 
 
 class TestWebDashboardAndSchedulerFixes:

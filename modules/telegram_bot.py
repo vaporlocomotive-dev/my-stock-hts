@@ -2639,10 +2639,18 @@ class TelegramCommander:
             elif days == 30: period_str = "월간"
             else: period_str = f"최근 {days}일"
 
-        target_cano = config.session.auto_cano or config.session.cano
-        target_acnt = config.session.auto_acnt_prdt_cd if config.session.auto_cano else config.session.acnt_prdt_cd
-        target_account = f"{target_cano}-{target_acnt}" if target_cano and target_acnt else None
-        all_trades = self._get_refined_trades_cached(target_account=target_account)
+        target_cano = str(config.session.auto_cano or config.session.cano or "").strip()
+        raw_acnt = config.session.auto_acnt_prdt_cd if config.session.auto_cano else config.session.acnt_prdt_cd
+        target_acnt = str(raw_acnt or "").strip()
+        is_no_acnt_mode = bool(getattr(config.session, 'is_toss', False) or getattr(config.session, 'is_paper', False))
+        if target_cano and target_acnt:
+            all_trades = self._get_refined_trades_cached(target_account=f"{target_cano}-{target_acnt}")
+        elif target_cano and is_no_acnt_mode:
+            # 토스·가상투자 모드는 acnt_prdt_cd 가 빈 문자열이며 DB account 는 "{cano}-" 형식으로 저장된다.
+            all_trades = self._get_refined_trades_cached(target_account=f"{target_cano}-")
+        else:
+            # 활성 계좌를 특정할 수 없으면 fail-closed (account=None 전체 계좌 노출 방지).
+            all_trades = []
         
         trades = []
         for t in all_trades:

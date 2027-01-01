@@ -16,23 +16,34 @@ def cleanup_db_connection():
 # ---------------------------------------------------------
 def test_settings_apply_presets():
     """시장 국면별 전략 프리셋 적용 로직 검증"""
-    # Bull 적용
-    msg = settings.apply_strategy_preset("bull", interactive=False)
-    assert "강세장" in msg
-    assert config.settings.SYSTEM_INVEST_PER_STOCK == settings.DEFAULT_PRESETS["bull"]["SYSTEM_INVEST_PER_STOCK"]
+    st = config.settings
+    saved = st.model_dump()
+    try:
+        # Bull 적용
+        msg = settings.apply_strategy_preset("bull", interactive=False)
+        assert "강세장" in msg
+        assert config.settings.SYSTEM_INVEST_PER_STOCK == settings.DEFAULT_PRESETS["bull"]["SYSTEM_INVEST_PER_STOCK"]
 
-    # Bear 적용
-    msg = settings.apply_strategy_preset("bear", interactive=False)
-    assert "약세장" in msg
-    assert config.settings.SYSTEM_INVEST_PER_STOCK == settings.DEFAULT_PRESETS["bear"]["SYSTEM_INVEST_PER_STOCK"]
-    
-    # Sideways 적용
-    msg = settings.apply_strategy_preset("sideways", interactive=False)
-    assert "횡보장" in msg
-    
-    # Default 적용
-    msg = settings.apply_strategy_preset("default", interactive=False)
-    assert "기본설정" in msg
+        # Bear 적용
+        msg = settings.apply_strategy_preset("bear", interactive=False)
+        assert "약세장" in msg
+        assert config.settings.SYSTEM_INVEST_PER_STOCK == settings.DEFAULT_PRESETS["bear"]["SYSTEM_INVEST_PER_STOCK"]
+
+        # Sideways 적용
+        msg = settings.apply_strategy_preset("sideways", interactive=False)
+        assert "횡보장" in msg
+
+        # Default 적용
+        msg = settings.apply_strategy_preset("default", interactive=False)
+        assert "기본설정" in msg
+    finally:
+        for k, v in saved.items():
+            cur_v = getattr(st, k, None)
+            if isinstance(cur_v, dict) and isinstance(v, dict):
+                cur_v.clear()
+                cur_v.update(v)
+            else:
+                object.__setattr__(st, k, v)
 
 def test_settings_reset_to_default():
     """전체 설정 기본값 초기화 검증"""

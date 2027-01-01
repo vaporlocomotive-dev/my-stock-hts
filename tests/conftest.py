@@ -413,6 +413,17 @@ def _mock_index_chart_df(periods=60):
     })
 
 
+def _exact_equal(a, b):
+    """형(int/float/bool)까지 포함한 재귀 동등 비교 — Python 의 `70 == 70.0`, `0 == False` 누수를 막는다."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_exact_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_exact_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 @pytest.fixture(autouse=True)
 def isolate_config_values():
     """[격리 · 2026-10-03] 테스트가 `config.X = v` 로 직접 바꾼 값을 매 테스트 뒤 되돌린다.
@@ -421,9 +432,10 @@ def isolate_config_values():
     monkeypatch 없이 대입한 값은 **같은 xdist 워커의 다음 테스트로 그대로 샌다**. 실측: 테스트 30여 곳이
     `config.USE_VOLATILITY_TARGETING = False` 를 되돌리지 않아, 테스트 몇 건을 추가해 분배가 바뀌자
     test_settings_guardrails·지수 폴백 체인이 실행마다 다른 조합으로 실패했다(기준선에선 우연히 통과).
-    settings 필드는 값으로, 모듈의 기존 대문자 속성은 참조로 복원한다. 새로 생긴 이름은 지우지 않는다 —
-    monkeypatch(raising=False)가 이 픽스처보다 나중에 delattr 로 거두므로 먼저 지우면 KeyError 다.
-    dict 값의 제자리 변경까지는 되돌리지 못한다.
+    settings 필드는 형(int/float/bool)까지 비교해 값으로(dict 는 제자리 복원), 모듈의 기존 대문자 속성은
+    참조로 복원한다. 새로 생긴 이름은 지우지 않는다 — monkeypatch(raising=False)가 이 픽스처보다 나중에
+    delattr 로 거두므로 먼저 지우면 KeyError 다.
+    세션 시작 시점의 값(setup_config 결과)을 그대로 스냅샷하므로 운용 설정 파일 누수 검사는 약해지지 않는다.
     """
     st = config.settings
     fields = st.model_dump()
@@ -432,8 +444,13 @@ def isolate_config_values():
     if config.settings is not st:
         config.__dict__["settings"] = st
     for k, v in fields.items():
-        if getattr(st, k, None) != v:
-            object.__setattr__(st, k, v)
+        cur_v = getattr(st, k, None)
+        if not _exact_equal(cur_v, v):
+            if isinstance(cur_v, dict) and isinstance(v, dict):
+                cur_v.clear()
+                cur_v.update(v)
+            else:
+                object.__setattr__(st, k, v)
     cur = vars(config)
     for k, v in module_upper.items():
         if cur.get(k) is not v:
